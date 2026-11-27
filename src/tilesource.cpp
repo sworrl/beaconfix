@@ -56,6 +56,24 @@ QString TileSource::key(Layer l, int z, int x, int y)
                          : QStringLiteral("%1/%2/%3/%4").arg(int(l)).arg(z).arg(x).arg(y);
 }
 
+static QString atlasUrl(TileSource::Layer l, int z, int x, int y, const QString &vDate)
+{
+    switch (l) {
+    case TileSource::Roads:      return QStringLiteral("https://atlas.falcontechnix.com/tiles/esri-transportation/%1/%2/%3.png").arg(z).arg(x).arg(y);
+    case TileSource::Dem:        return QStringLiteral("https://atlas.falcontechnix.com/tiles/terrain-global/%1/%2/%3.png").arg(z).arg(x).arg(y);
+    case TileSource::Contours:   return {};
+    case TileSource::SatClarity: return QStringLiteral("https://atlas.falcontechnix.com/tiles/esri-clarity/%1/%2/%3.jpg").arg(z).arg(x).arg(y);
+    case TileSource::SatUsgs:    return QStringLiteral("https://atlas.falcontechnix.com/tiles/usgs-imagery/%1/%2/%3.jpg").arg(z).arg(x).arg(y);
+    case TileSource::SatViirs:   return QStringLiteral("https://atlas.falcontechnix.com/tiles/gibs-viirs-truecolor/%1/%2/%3.jpg?t=%4").arg(z).arg(x).arg(y).arg(vDate);
+    case TileSource::Labels:     return QStringLiteral("https://atlas.falcontechnix.com/tiles/esri-places/%1/%2/%3.png").arg(z).arg(x).arg(y);
+    case TileSource::Satellite:  return QStringLiteral("https://atlas.falcontechnix.com/tiles/esri-imagery/%1/%2/%3.jpg").arg(z).arg(x).arg(y);
+    case TileSource::Topo:       return QStringLiteral("https://atlas.falcontechnix.com/tiles/opentopomap/%1/%2/%3.png").arg(z).arg(x).arg(y);
+    case TileSource::Dark:
+    case TileSource::Streets:    break;
+    }
+    return QStringLiteral("https://atlas.falcontechnix.com/tiles/esri-streets/%1/%2/%3.jpg").arg(z).arg(x).arg(y);
+}
+
 // All keyless: OSM (Dark = OSM through nightMode()), Esri imagery + place labels, OpenTopoMap,
 // and the other satellite sources (USGS, NASA GIBS)
 QString TileSource::upstreamUrl(Layer l, int z, int x, int y)
@@ -133,19 +151,18 @@ void TileSource::get(Layer l, int z, int x, int y, QObject *context, Done done)
     if (busy) return;
     if (l == Contours) { contourTile(z, x, y); return; }
 
-    QNetworkRequest req{QUrl(upstreamUrl(l, z, x, y))};
+    QNetworkRequest req{QUrl(atlasUrl(l, z, x, y, viirsDate()))};
     req.setHeader(QNetworkRequest::UserAgentHeader, QString::fromLatin1(TILE_UA));
+    const QString atlasKey = qEnvironmentVariable("BEACONFIX_ATLAS_KEY").isEmpty()
+        ? QSettings().value(QStringLiteral("atlasKey")).toString()
+        : qEnvironmentVariable("BEACONFIX_ATLAS_KEY");
+    if (!atlasKey.isEmpty())
+        req.setRawHeader("X-Atlas-Key", atlasKey.toUtf8());
     req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::PreferCache);
-    req.setTransferTimeout(20000);
+    req.setTransferTimeout(15000);
     QNetworkReply *rep = m_nam.get(req);
     m_replies.insert(k, rep);
-    connect(rep, &QNetworkReply::finished, this, [this, rep, k, l] {
-        rep->deleteLater();
-        if (m_replies.value(k) != rep) return;          // cancelled (and k may belong to a newer request)
-        m_replies.remove(k);
-        if (rep->error() != QNetworkReply::NoError) { deliver(k, QImage()); return; }
-        const QByteArray body = rep->readAll();
-        QByteArray type = rep->header(QNetworkRequest::ContentTypeHeader).toByteArray();
+    auto finishReply = [this, k, l](const QByteArray &body, QByteArray type) {
         if (!type.startsWith("image/")) type = body.startsWith("\xFF\xD8") ? "image/jpeg" : "image/png";
         // Decode (+ night filter) off the GUI thread; m_pool is drained before this object goes
         m_pool.start([this, k, l, body, type] {
@@ -158,6 +175,29 @@ void TileSource::get(Layer l, int z, int x, int y, QObject *context, Done done)
                 if (!img.isNull() && l != Dark) m_encoded.insert(k, new Encoded{body, type}, body.size());   // the widget gets the bytes untouched
                 deliver(k, img);
             }, Qt::QueuedConnection);
+        });
+    };
+    connect(rep, &QNetworkReply::finished, this, [this, rep, k, l, z, x, y, finishReply] {
+        rep->deleteLater();
+        if (m_replies.value(k) != rep) return;          // cancelled (and k may belong to a newer request)
+        m_replies.remove(k);
+        if (rep->error() == QNetworkReply::NoError) {
+            finishReply(rep->readAll(), rep->header(QNetworkRequest::ContentTypeHeader).toByteArray());
+            return;
+        }
+        // Fallback to direct upstream URL if atlas is unreachable
+        QNetworkRequest fbReq{QUrl(upstreamUrl(l, z, x, y))};
+        fbReq.setHeader(QNetworkRequest::UserAgentHeader, QString::fromLatin1(TILE_UA));
+        fbReq.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::PreferCache);
+        fbReq.setTransferTimeout(20000);
+        QNetworkReply *fbRep = m_nam.get(fbReq);
+        m_replies.insert(k, fbRep);
+        connect(fbRep, &QNetworkReply::finished, this, [this, fbRep, k, finishReply] {
+            fbRep->deleteLater();
+            if (m_replies.value(k) != fbRep) return;
+            m_replies.remove(k);
+            if (fbRep->error() != QNetworkReply::NoError) { deliver(k, QImage()); return; }
+            finishReply(fbRep->readAll(), fbRep->header(QNetworkRequest::ContentTypeHeader).toByteArray());
         });
     });
 }
@@ -188,7 +228,7 @@ void TileSource::cancel(Layer l, int z, int x, int y, QObject *context)
 bool TileSource::listen()
 {
     for (quint16 port = 47821; port < 47831; ++port)
-        if (m_server.listen(QHostAddress::LocalHost, port)) return true;
+        if (m_server.listen(QHostAddress::Any, port)) return true;
     return false;
 }
 

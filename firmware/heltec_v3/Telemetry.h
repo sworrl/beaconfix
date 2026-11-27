@@ -71,19 +71,28 @@ public:
     }
 
     void emitProbe(const DetectedFrame& f) {
-        char macStr[18];
+        char macStr[18], serialStr[16];
         WifiMonitor::formatMac(f.mac, macStr);
+        RfAuditEngine::mintSerial("CL", f.mac, serialStr, sizeof(serialStr));
+        const ClientAuditRecord* cr = RfAuditEngine::instance().findClient(f.mac);
+        const char* vendor = RfAuditEngine::lookupVendor(f.mac);
+        uint8_t conf = cr ? cr->confidence : 60;
+        const char* dtype = cr ? cr->deviceType : RfAuditEngine::fingerprintDevice(f.mac, f.ssid, false, &conf);
+        float cscore = cr ? cr->clientScore : 55.0f;
+        bool isRand = RfAuditEngine::isRandomizedMac(f.mac);
 
-        char buf[320];
+        char buf[448];
         if (NodeConfig::instance().hasGpsFix()) {
             snprintf(buf, sizeof(buf),
-                "{\"type\":\"probe\",\"mac\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,\"seq\":%u,\"ts\":%lu,\"ts_us\":%llu,\"lat\":%.6f,\"lon\":%.6f,\"acc\":%.1f}",
-                macStr, f.ssid, f.rssi, f.channel, f.seq, f.timestampMs, (unsigned long long)TimeSync::instance().getNowUs(),
+                "{\"type\":\"probe\",\"serial\":\"%s\",\"mac\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,\"seq\":%u,\"vendor\":\"%s\",\"dtype\":\"%s\",\"conf\":%u,\"rand\":%s,\"cscore\":%.1f,\"ts\":%lu,\"ts_us\":%llu,\"lat\":%.6f,\"lon\":%.6f,\"acc\":%.1f}",
+                serialStr, macStr, f.ssid, f.rssi, f.channel, f.seq, vendor, dtype, conf, isRand ? "true" : "false", cscore,
+                f.timestampMs, (unsigned long long)TimeSync::instance().getNowUs(),
                 NodeConfig::instance().getLat(), NodeConfig::instance().getLon(), NodeConfig::instance().getAccM());
         } else {
             snprintf(buf, sizeof(buf),
-                "{\"type\":\"probe\",\"mac\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,\"seq\":%u,\"ts\":%lu,\"ts_us\":%llu}",
-                macStr, f.ssid, f.rssi, f.channel, f.seq, f.timestampMs, (unsigned long long)TimeSync::instance().getNowUs());
+                "{\"type\":\"probe\",\"serial\":\"%s\",\"mac\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,\"seq\":%u,\"vendor\":\"%s\",\"dtype\":\"%s\",\"conf\":%u,\"rand\":%s,\"cscore\":%.1f,\"ts\":%lu,\"ts_us\":%llu}",
+                serialStr, macStr, f.ssid, f.rssi, f.channel, f.seq, vendor, dtype, conf, isRand ? "true" : "false", cscore,
+                f.timestampMs, (unsigned long long)TimeSync::instance().getNowUs());
         }
         broadcastJson(buf, true, true, fnv(f.ssid, strlen(f.ssid), fnv(f.mac, 6)), 30000);
     }
@@ -92,21 +101,56 @@ public:
         // An AP beacons ~10x a second; one report per AP every few seconds is
         // plenty, and over WiFi every frame flooded the network the node is on.
         if (!beaconDue(f)) return;
-        char macStr[18];
+        char macStr[18], serialStr[16];
         WifiMonitor::formatMac(f.mac, macStr);
+        RfAuditEngine::mintSerial("AP", f.mac, serialStr, sizeof(serialStr));
+        const ApAuditRecord* ar = RfAuditEngine::instance().findAp(f.mac);
+        const char* vendor = RfAuditEngine::lookupVendor(f.mac);
+        uint8_t conf = 60;
+        const char* dtype = RfAuditEngine::fingerprintDevice(f.mac, f.ssid, true, &conf);
+        const char* secStr = ar ? RfAuditEngine::securityToStr(ar->security) : "WPA2";
+        uint8_t pmf = ar ? ar->pmf : 0;
+        uint8_t wps = ar ? ar->wps : 0;
+        uint8_t pixie = ar ? ar->wpsPixieRisk : 0;
+        float score = ar ? ar->smoothedScore : 50.0f;
+        uint8_t stars = ar ? ar->starRating : 3;
+        float stab = ar ? ar->stabilityScore : 85.0f;
+        float snr = ar ? ar->snrDb : 20.0f;
+        float distM = ar ? ar->distanceM : 10.0f;
+        bool uplinkProt = RfAuditEngine::instance().isProtectedUplink(f.mac);
 
-        char buf[320];
+        char buf[544];
         if (NodeConfig::instance().hasGpsFix()) {
             snprintf(buf, sizeof(buf),
-                "{\"type\":\"beacon\",\"bssid\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,\"ts\":%lu,\"ts_us\":%llu,\"lat\":%.6f,\"lon\":%.6f,\"acc\":%.1f}",
-                macStr, f.ssid, f.rssi, f.channel, f.timestampMs, (unsigned long long)TimeSync::instance().getNowUs(),
+                "{\"type\":\"beacon\",\"serial\":\"%s\",\"bssid\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,\"sec\":\"%s\",\"pmf\":%u,\"wps\":%u,\"pixie\":%u,\"score\":%.1f,\"stars\":%u,\"stab\":%.0f,\"snr\":%.1f,\"dist_m\":%.1f,\"vendor\":\"%s\",\"dtype\":\"%s\",\"uplink\":%s,\"ts\":%lu,\"ts_us\":%llu,\"lat\":%.6f,\"lon\":%.6f,\"acc\":%.1f}",
+                serialStr, macStr, f.ssid, f.rssi, f.channel, secStr, pmf, wps, pixie, score, stars, stab, snr, distM, vendor, dtype,
+                uplinkProt ? "true" : "false", f.timestampMs, (unsigned long long)TimeSync::instance().getNowUs(),
                 NodeConfig::instance().getLat(), NodeConfig::instance().getLon(), NodeConfig::instance().getAccM());
         } else {
             snprintf(buf, sizeof(buf),
-                "{\"type\":\"beacon\",\"bssid\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,\"ts\":%lu,\"ts_us\":%llu}",
-                macStr, f.ssid, f.rssi, f.channel, f.timestampMs, (unsigned long long)TimeSync::instance().getNowUs());
+                "{\"type\":\"beacon\",\"serial\":\"%s\",\"bssid\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,\"sec\":\"%s\",\"pmf\":%u,\"wps\":%u,\"pixie\":%u,\"score\":%.1f,\"stars\":%u,\"stab\":%.0f,\"snr\":%.1f,\"dist_m\":%.1f,\"vendor\":\"%s\",\"dtype\":\"%s\",\"uplink\":%s,\"ts\":%lu,\"ts_us\":%llu}",
+                serialStr, macStr, f.ssid, f.rssi, f.channel, secStr, pmf, wps, pixie, score, stars, stab, snr, distM, vendor, dtype,
+                uplinkProt ? "true" : "false", f.timestampMs, (unsigned long long)TimeSync::instance().getNowUs());
         }
         broadcastJson(buf, false, true, fnv(f.mac, 6), 60000);
+    }
+
+    void emitHandshake(const DetectedFrame& f) {
+        char bssidStr[18], staStr[18], serialStr[16];
+        WifiMonitor::formatMac(f.mac, bssidStr);
+        WifiMonitor::formatMac(f.targetMac, staStr);
+        RfAuditEngine::mintSerial("HS", f.mac, serialStr, sizeof(serialStr));
+
+        char buf[352];
+        snprintf(buf, sizeof(buf),
+            "{\"type\":\"eapol_handshake\",\"serial\":\"%s\",\"bssid\":\"%s\",\"sta\":\"%s\",\"ch\":%u,\"rssi\":%d,\"mask\":%u,\"m1\":%s,\"m2\":%s,\"m3\":%s,\"m4\":%s,\"quality\":%u,\"ts\":%lu,\"ts_us\":%llu}",
+            serialStr, bssidStr, staStr, f.channel, f.rssi, f.eapolMask,
+            (f.eapolMask & 0x01) ? "true" : "false",
+            (f.eapolMask & 0x02) ? "true" : "false",
+            (f.eapolMask & 0x04) ? "true" : "false",
+            (f.eapolMask & 0x08) ? "true" : "false",
+            f.eapolQuality, f.timestampMs, (unsigned long long)TimeSync::instance().getNowUs());
+        broadcastJson(buf, true, true, fnv(f.mac, 6, 0x888Eu), 15000);
     }
 
     void emitDeauth(const DetectedFrame& f) {

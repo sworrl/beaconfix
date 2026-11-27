@@ -1,0 +1,63 @@
+{
+  "$schema": "https://taskbarwidgets.dev/schemas/widget-v4.schema.json",
+  "schemaVersion": 4,
+  "id": "com.falcontechnix.beaconfix",
+  "version": "1.0.0",
+  "minHostVersion": "0.5.4",
+  "displayName": "BeaconFix Weather",
+  "description": "BeaconFix live Wi-Fi position and weather on the Windows 11 taskbar: NWR/SpectraNode or Open-Meteo, with rain nowcast and alerts.",
+  "author": {
+    "name": "Falcon Technix"
+  },
+  "category": "Weather",
+  "size": {
+    "width": 214,
+    "height": 44
+  },
+  "renderer": {
+    "type": "native",
+    "entry": "compact.json",
+    "expandedEntry": "expanded.json",
+    "expandedSize": {
+      "width": 430,
+      "height": 250
+    },
+    "expandDirection": "up",
+    "activation": "click"
+  },
+  "runtime": {
+    "type": "process",
+    "entry": "provider.ps1",
+    "arguments": [],
+    "protocol": "json-lines-v1",
+    "lifetime": "persistent",
+    "runAs": "user",
+    "workingDirectory": "package"
+  },
+  "permissions": {
+    "required": [
+      {
+        "id": "system.fullAccess",
+        "reason": "Runs the packaged PowerShell provider under the current user to read BeaconFix's local snapshot and to open the BeaconFix app when the user clicks the widget."
+      },
+      {
+        "id": "filesystem.read",
+        "scope": "%LOCALAPPDATA%\\BeaconFix\\widget.json",
+        "reason": "Reads the weather/location snapshot that the BeaconFix desktop app already writes; no other files are read."
+      },
+      {
+        "id": "process.start",
+        "scope": [
+          "%LOCALAPPDATA%\\BeaconFix\\BeaconFix.Desktop.exe"
+        ],
+        "reason": "Opens the BeaconFix weather window when the user clicks Open BeaconFix."
+      }
+    ],
+    "optional": []
+  },
+  "supportsMultipleInstances": false,
+  "settings": []
+}
+
+
+

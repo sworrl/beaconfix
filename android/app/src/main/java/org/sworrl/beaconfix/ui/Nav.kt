@@ -1,9 +1,12 @@
 package org.sworrl.beaconfix.ui
 
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Home
@@ -13,6 +16,7 @@ import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.RssFeed
 import androidx.compose.material3.Icon
@@ -58,6 +62,7 @@ import org.sworrl.beaconfix.ui.screens.SettingsScreen
 import org.sworrl.beaconfix.ui.screens.SurveyScreen
 import org.sworrl.beaconfix.ui.screens.SyncScreen
 import org.sworrl.beaconfix.ui.screens.TripScreen
+import org.sworrl.beaconfix.ui.screens.WeatherScreen
 import org.sworrl.beaconfix.ui.screens.WidgetGalleryScreen
 import org.sworrl.beaconfix.ui.screens.ImportScreen
 import org.sworrl.beaconfix.ui.vm.IdentityViewModel
@@ -68,9 +73,10 @@ data class Dest(val route: String, val label: String, val icon: ImageVector? = n
 val DESTS = listOf(
     Dest("home", "Home", icon = Icons.Default.Home, phoneTab = true),
     Dest("map", "Map", icon = Icons.Default.Map, phoneTab = true),
+    Dest("weather", "Weather", icon = Icons.Default.WbSunny, phoneTab = true),
     Dest("esp_nodes", "Nodes", icon = Icons.Default.RssFeed, phoneTab = true),
     Dest("alpr", "Dash Cam", iconRes = org.sworrl.beaconfix.R.drawable.alpr_ic_camera, phoneTab = true),
-    Dest("beacons", "Beacons", icon = Icons.Default.Wifi, phoneTab = true),
+    Dest("beacons", "Beacons", icon = Icons.Default.Wifi, phoneTab = false),
     Dest("more", "More", icon = Icons.Default.MoreHoriz, phoneTab = true),
     Dest("nearby", "Places", icon = Icons.Default.Place, phoneTab = false),
     Dest("detector", "Detector", icon = Icons.Default.Radar, phoneTab = false),
@@ -131,7 +137,7 @@ fun BeaconFixRoot(launch: LaunchArgs = LaunchArgs()) {
             "help" -> nav.navigate("help?focus="); "help_peds" -> nav.navigate("help?focus=peds"); "find_rv" -> nav.navigate("home") { popUpTo("home"); launchSingleTop = true }
             "share_location" -> shareVm.shareLocation(ctx)
             "sighting" -> launch.sightingUid?.let { nav.navigate("sighting/" + android.net.Uri.encode(it)) } ?: nav.navigate("sightings")
-            "identity", "widgets", "import", "map", "beacons", "survey", "settings", "trip", "events", "nearby", "more", "sync_tab", "anchors", "detector", "hub", "alpr", "link", "sightings", "licenses", "esp_nodes" -> nav.navigate(if (launch.action == "sync_tab") "sync" else launch.action)
+            "identity", "widgets", "import", "map", "weather", "beacons", "survey", "settings", "trip", "events", "nearby", "more", "sync_tab", "anchors", "detector", "hub", "alpr", "link", "sightings", "licenses", "esp_nodes" -> nav.navigate(if (launch.action == "sync_tab") "sync" else launch.action)
         }
     }
     val wide = currentWindowAdaptiveInfo().windowSizeClass.windowWidthSizeClass != WindowWidthSizeClass.COMPACT
@@ -141,7 +147,11 @@ fun BeaconFixRoot(launch: LaunchArgs = LaunchArgs()) {
     val selected: (Dest) -> Boolean = { t -> dest?.hierarchy?.any { it.route == t.route } == true }
     if (wide) {
         Row(Modifier.fillMaxSize()) {
-            NavigationRail { for (t in DESTS.filter { it.route != "more" }) NavigationRailItem(selected = selected(t), onClick = { go(t.route) }, icon = { DestIcon(t) }, label = { Text(t.label) }) }
+            NavigationRail {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    for (t in DESTS.filter { it.route != "more" }) NavigationRailItem(selected = selected(t), onClick = { go(t.route) }, icon = { DestIcon(t) }, label = { Text(t.label) })
+                }
+            }
             Graph(nav, idVm, Modifier.fillMaxSize(), launch.file)
         }
     } else Scaffold(bottomBar = { NavigationBar { for (t in DESTS.filter { it.phoneTab }) NavigationBarItem(selected = selected(t), onClick = { go(t.route) }, icon = { DestIcon(t) }, label = { Text(t.label) }) } }) { pad -> Graph(nav, idVm, Modifier.padding(pad), launch.file) }
@@ -150,8 +160,9 @@ fun BeaconFixRoot(launch: LaunchArgs = LaunchArgs()) {
 @Composable
 private fun Graph(nav: NavHostController, idVm: IdentityViewModel, modifier: Modifier, incomingFile: android.net.Uri? = null) {
     NavHost(nav, startDestination = "home", modifier = modifier) {
-        composable("home") { HomeScreen(onPair = { nav.navigate("link") }, onIdentity = { nav.navigate("identity") }, onHelp = { nav.navigate("help?focus=") }, onMap = { nav.navigate("map") }) }
+        composable("home") { HomeScreen(onPair = { nav.navigate("link") }, onIdentity = { nav.navigate("identity") }, onHelp = { nav.navigate("help?focus=") }, onMap = { nav.navigate("map") }, onWeather = { nav.navigate("weather") }) }
         composable("map") { MapScreen() }
+        composable("weather") { WeatherScreen() }
         composable("beacons") { BeaconsScreen() }
         composable("nearby") { NearbyScreen(onHelp = { nav.navigate("help?focus=") }, onMap = { nav.navigate("map") }) }
         composable("more") { MoreScreen(onGo = { nav.navigate(it) }) }

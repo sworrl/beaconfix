@@ -220,19 +220,30 @@ public:
             }
         } else {
             // MOBILE MODE:
-            // Intended for portable / battery-powered field nodes. Meshes back to the Base Station.
-            // (Only acts as temporary emergency gateway if a direct USB or BLE client is actively attached)
-            m_isGateway = (usbLive || bleLive);
+            // Intended for portable / battery-powered field nodes. Store-and-forwards to the fastest upward neighbor:
+            // direct USB, BLE (Phone/Field Server), or Wi-Fi STA link first (hops = 0), otherwise the closest/strongest
+            // mesh neighbor ranked by (hopsToGateway ASC, rssi DESC, stratum ASC).
+            m_isGateway = (usbLive || bleLive || staLive);
             if (m_isGateway) {
                 m_hopsToGateway = 0;
             } else {
-                // Find shortest route back to Base Station from active neighbors
+                // Find fastest / closest upward neighbor by (hopsToGateway ASC, rssi DESC, stratum ASC)
                 uint8_t bestHops = 254;
+                int8_t bestRssi = -127;
+                uint8_t bestStratum = 255;
                 int bestIdx = -1;
                 for (int i = 0; i < m_neighborCount; i++) {
-                    if (now - m_neighbors[i].lastSeenMs < 45000) {
-                        if (m_neighbors[i].hopsToGateway < bestHops) {
-                            bestHops = m_neighbors[i].hopsToGateway;
+                    if (now - m_neighbors[i].lastSeenMs < 45000 && m_neighbors[i].hopsToGateway < 254) {
+                        uint8_t h = m_neighbors[i].hopsToGateway;
+                        int8_t r = m_neighbors[i].rssi;
+                        uint8_t s = m_neighbors[i].stratum;
+                        bool better = (h < bestHops) ||
+                                      (h == bestHops && r > bestRssi + 2) ||
+                                      (h == bestHops && abs((int)r - (int)bestRssi) <= 2 && s < bestStratum);
+                        if (better) {
+                            bestHops = h;
+                            bestRssi = r;
+                            bestStratum = s;
                             bestIdx = i;
                         }
                     }
@@ -241,7 +252,7 @@ public:
                     m_hopsToGateway = bestHops + 1;
                     memcpy(m_nextHopMac, m_neighbors[bestIdx].mac, 6);
                 } else {
-                    m_hopsToGateway = 255; // Out of range of Base Station -> queue in store-and-forward
+                    m_hopsToGateway = 255; // Out of range of any upward neighbor -> queue in store-and-forward
                 }
             }
         }
@@ -563,12 +574,19 @@ private:
         memset(m_neighbors, 0, sizeof(m_neighbors));
     }
 
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
     static void espNowRecvCb(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
         if (info && data && len > 0) {
             uint8_t ch = info->rx_ctrl ? info->rx_ctrl->channel : 0;
             MeshEngine::instance().handleRawFrame(info->src_addr, data, len, info->rx_ctrl ? info->rx_ctrl->rssi : -60, ch);
         }
     }
+#else
+    static void espNowRecvCb(const uint8_t* mac, const uint8_t* data, int len) {
+        if (mac && data && len > 0)
+            MeshEngine::instance().handleRawFrame(mac, data, len, -60, 0);
+    }
+#endif
 
     bool isDuplicate(uint32_t msgId) {
         for (int i = 0; i < MESH_DEDUP_SIZE; i++) {

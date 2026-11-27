@@ -5,6 +5,7 @@
 #include <WiFi.h>
 #include "LedPatterns.h"
 #include "MeshEngine.h"
+#include "RfAuditEngine.h"
 
 // 802.11 Management frame header
 typedef struct {
@@ -23,7 +24,8 @@ enum FrameCategory {
     CAT_DEAUTH = 3,
     CAT_DISASSOC = 4,
     CAT_OTHER_MGMT = 5,
-    CAT_DATA = 6
+    CAT_DATA = 6,
+    CAT_EAPOL = 7
 };
 
 struct DetectedFrame {
@@ -35,6 +37,8 @@ struct DetectedFrame {
     uint8_t targetMac[6];
     char ssid[34];
     uint16_t reasonCode;
+    uint8_t eapolMask;
+    uint8_t eapolQuality;
     uint32_t timestampMs;
 };
 
@@ -152,6 +156,27 @@ private:
             }
         }
 
+        // Passive 802.11 Data / EAPOL 4-Way Handshake Quality Dissector (Gattrose-NG HandshakeService)
+        if (type == WIFI_PKT_DATA) {
+            HandshakeAuditRecord* hs = RfAuditEngine::instance().inspectDataFrame(payload, len, pkt->rx_ctrl.rssi, pkt->rx_ctrl.channel);
+            if (hs && !hs->emitted && m_frameQueue) {
+                hs->emitted = true;
+                DetectedFrame ef;
+                memset(&ef, 0, sizeof(ef));
+                ef.category = CAT_EAPOL;
+                ef.rssi = pkt->rx_ctrl.rssi;
+                ef.channel = pkt->rx_ctrl.channel;
+                ef.seq = hdr->seqctl >> 4;
+                memcpy(ef.mac, hs->bssid, 6);
+                memcpy(ef.targetMac, hs->staMac, 6);
+                ef.eapolMask = hs->msgMask;
+                ef.eapolQuality = hs->qualityScore;
+                ef.timestampMs = millis();
+                xQueueSendFromISR(m_frameQueue, &ef, NULL);
+            }
+            return;
+        }
+
         if (type != WIFI_PKT_MGMT) {
             return;
         }
@@ -199,6 +224,7 @@ private:
                         remaining -= (2 + tagLen);
                     }
                 }
+                RfAuditEngine::instance().observeClient(frame.mac, hdr->bssid, frame.ssid, frame.rssi, frame.channel);
                 break;
 
             case 0x08: // Beacon
@@ -226,6 +252,7 @@ private:
                         remaining -= (2 + tagLen);
                     }
                 }
+                RfAuditEngine::instance().observeBeacon(frame.mac, frame.ssid, frame.rssi, frame.channel, payload, len);
                 break;
 
             case 0x0C: // Deauthentication

@@ -32,6 +32,10 @@ public:
 
     bool        enrolled() const { return m_rk.size() == 32 && !m_deviceId.isEmpty(); }
     QString     name() const { return m_name; }
+    QString     url() const { return m_url; }
+    QString     fingerprint() const { return m_fingerprint; }
+    bool        lastOk() const { return m_lastOk; }
+    qint64      rttMs() const { return m_lastRttMs; }
     QJsonObject statusJson() const;
 
     using Reply = std::function<void(int status, const QByteArray &plain, const QString &error)>;
@@ -71,6 +75,7 @@ private:
     QDateTime m_lastHeartbeat, m_lastJobs;
     bool m_busy = false, m_posBusy = false, m_lastOk = false;
     int m_failures = 0;
+    qint64 m_lastRttMs = -1;
     QDateTime m_lastSync, m_nextSync, m_lastPublish, m_publishedFix;
     QString m_lastResult, m_lastError;
     QList<std::function<void(bool, const QString &)>> m_waiters;

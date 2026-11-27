@@ -23,6 +23,8 @@ import org.sworrl.beaconfix.ui.theme.Slate
 
 data class MoreItem(val route: String, val icon: String, val title: String, val body: String)
 val MORE = listOf(
+    MoreItem("weather", "⛅", "Weather & Radar", "Live forecast, freeze risk alerts, solar day/night arc, and interactive Windy radar"),
+    MoreItem("beacons", "📶", "Beacons", "Detected Wi-Fi APs, signal strength, BSSID list, and survey capture"),
     MoreItem("link", "🔗", "Link a PC", "Scan the QR on your PC or tap it on this network — links the PC and enrols with your hub. Nothing to type"),
     MoreItem("help?focus=", "🏥", "Help & nearest ER", "The emergency number, your position for the dispatcher, the nearest children's ER, ER, urgent care, police and fire"),
     MoreItem("trip", "🧭", "Trip", "Distances, stops, places visited, the rank ladder and milestones"),

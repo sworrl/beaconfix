@@ -61,6 +61,8 @@ ways with every BeaconFix desktop or laptop that shares your identity.
   GPX export through the system file picker.
 - **Backup** of the phone's own beacons, observations, fixes and anchors to a file or straight
   to the RV's desktop (never the identity, tokens or settings).
+- **Weather, Freeze & Radar.** Built-in live weather driven from the active phone or paired desktop fix: Open-Meteo current conditions, feels-like, humidity, dew point, pressure trend, UV, wind/gusts, 24-hour strip, 7-day thermal Hi/Lo range bars with a 32 F / 0 C freeze tick, sub-freezing/hard-freeze outlook timing until thaw, US NWS weather alerts, real solar day/night progress bar with moon phase/illumination, and an embedded interactive Windy radar view with switchable overlays (Radar, Satellite, Wind, Gusts, Temp, Rain, Snow, Clouds, Pressure).
+- **Android Desktop Mode & Adaptive Layout.** Resizable multi-window layout (`WindowWidthSizeClass`) with a scrollable `NavigationRail`, two-column Home dashboard, and a side-by-side Weather Forecast + Live Radar workspace on wide/external displays.
 - **Connected Wi-Fi safety**: the network you are on, graded like the beacon audit, with an
   optional alert for open networks.
 - **Home-screen widgets** (Help, Location, Beacons, Sync, Map) and a permanent, silent **status
@@ -79,8 +81,8 @@ ways with every BeaconFix desktop or laptop that shares your identity.
 
 | | |
 |---|---|
-| **Home** — permission problems (hidden when all is well), the nearest help, where the RV is, this phone's fix (place, accuracy, sun, time zone, emergency number, home distance), each desktop's card with elevation / trip / rank and the **measured range**, the collector switch, the connected Wi-Fi | **Map** — beacons with security colours and labels, both tracks, places from the offline cache (pediatric ERs on top) with a place sheet, a filter row, linked devices and the RV, anchors (⌖, draggable), ranging rings, refit animations; streets / dark / topo / satellite; long-press places an antenna |
-| **Beacons** — the security audit (same wording as the desktop's `security.js`), sparklines from the survey | **Places** — every desktop's and this phone's places, offline, with Help & medical / Kids ER / Civic / Kids & fun / Services / Open now chips, badges (ER, no ER, kids ER tier, open / closed), and Call / Directions / Share / Website / Map |
+| **Home**: permission status, nearest help, Weather & Freeze glance card (thermal Hi/Lo + solar arc), RV card, phone fix, paired desktop cards + measured range, collector switch, connected Wi-Fi | **Weather**: current conditions, NWS alerts, freeze-window countdown and thaw time, thermal Hi/Lo bars, 24 h strip, 7-day forecast, and interactive Windy radar (side-by-side on Desktop Mode) |
+| **Map**: beacons with security colors and labels, tracks, places from the offline cache (pediatric ERs on top), filter row, linked devices and RV, anchors, ranging rings, styles | **Places**: every desktop's and phone's places offline, with category chips, badges, and Call / Directions / Share / Website / Map |
 | **Help** — the emergency number, position for the dispatcher, the children's ER, ER, urgent care, police, fire, Poison Control, where the answer came from and how old it is | **Trip / Events** — the trip live or as saved, the journal of stops with GPX export; the live event stream (SSE) |
 | **Survey** — continuous scanning with live signal strengths | |
 | **Sync** — every desktop, push/pull counts, errors, identity sign-in | **Identity** — id, name, devices, links; export (QR / text / file / LAN code); link (QR both ways); forget |
@@ -143,7 +145,7 @@ Create a keystore once with `keytool -genkeypair -v -keystore release.jks -alias
 `MainActivity` reads extras so tests can drive the app without touching the screen:
 
 ```
-am start -n org.sworrl.beaconfix/.MainActivity --es action sync|scan|collector_on|collector_off|map|identity|anchors|…
+am start -n org.sworrl.beaconfix/.MainActivity --es action weather|sync|scan|collector_on|collector_off|map|identity|anchors|…
 am start … --es pair_host <desktop-ip> [--ei pair_port 47822]          # identity sign-in / pairing
 am start … --es action help|help_peds|share_location|find_rv|nearby|trip|…
 am start … --es import_host <host> --es import_code 123456 --es import_pass '<six words>'

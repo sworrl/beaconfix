@@ -16,6 +16,11 @@ signals:
     void openIdentityRequested();
     void openLinkRequested();
     void openEmergencyRequested();
+    void openRfLabRequested();
+    void runRfAuditRequested(bool passive);
+    void activeAuditorNodeRequested(const QString &nodeId);
+    void idempotentLoopToggled(bool enabled);
+    void openDeliverableRequested(bool pdf);
     void quitRequested();
 
 private:
@@ -26,7 +31,9 @@ private:
     QSystemTrayIcon m_icon;
     QMenu m_menu;
     QAction *m_placeAct = nullptr, *m_coordAct = nullptr, *m_ageAct = nullptr, *m_refreshAct = nullptr;
-    QMenu *m_intervalMenu = nullptr, *m_shareMenu = nullptr, *m_meshMenu = nullptr;
+    QMenu *m_intervalMenu = nullptr, *m_shareMenu = nullptr, *m_meshMenu = nullptr, *m_rfLabMenu = nullptr;
+    QActionGroup *m_auditorNodeGroup = nullptr;
+    QAction *m_idempotentLoopAct = nullptr;
     QAction *m_tripAct = nullptr, *m_sunAct = nullptr, *m_identityAct = nullptr;
     QTimer m_ageTimer;
 };

@@ -226,7 +226,7 @@ private:
         // Observation of cutoff knee: 15 points
         if (m_stats.learnedMin) score += 15;
 
-        m_stats.trainPct = (uint8_t)min(100UL, score);
+        m_stats.trainPct = (uint8_t)min((uint32_t)100UL, score);
         m_stats.isTrained = (m_stats.trainPct >= 50);
     }
 

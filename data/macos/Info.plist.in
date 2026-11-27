@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
+    <key>CFBundleIdentifier</key><string>org.sworrl.beaconfix</string>
+    <key>CFBundleName</key><string>BeaconFix</string>
+    <key>CFBundleDisplayName</key><string>BeaconFix</string>
+    <key>CFBundleIconFile</key><string>beaconfix</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
+    <key>CFBundleVersion</key><string>${MACOSX_BUNDLE_BUNDLE_VERSION}</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <!-- A menu-bar app: no Dock icon; the window opens from the menu-bar item -->
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>BeaconFix serves its LAN API to your linked phone and nodes.</string>
+    <key>NSLocationUsageDescription</key><string>BeaconFix uses your location to position this Mac.</string>
+</dict>
+</plist>

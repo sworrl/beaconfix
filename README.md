@@ -43,6 +43,7 @@ Every line below is also the updater. Run it again and you get the newest releas
 | **ESP32 or Heltec V3 node** | plug it in, open [flasher.falcontechnix.com](https://flasher.falcontechnix.com) in Chrome or Edge, pick the board |
 | **Raspberry Pi agent** (from a checkout) | `agent/install-on-pi.sh <user>@<pi>` |
 | **BeaconFix Lite** (a library for your own app) | `curl -fsSLO https://github.com/sworrl/beaconfix/releases/download/lite-v1.0.0/beaconfix-lite-1.0.0.aar` |
+| **Windows 11** (desktop app + real Widgets-board provider, from a checkout) | `.\windows\install-widget.ps1 -StartApp` |
 
 The flasher is new. If it gives you any trouble, `tools/flash_esp32.sh` and `tools/flash_heltec_v3.sh` do the same
 thing from a checkout. Either way the board ends up taking updates signed with **your** key and nobody else's (see
@@ -50,6 +51,12 @@ thing from a checkout. Either way the board ends up taking updates signed with *
 
 After installing, add **BeaconFix** through *Add Widgets*. The tray starts at login. On the phone, open *Link a PC*
 and scan the QR the desktop shows (*Link a device…* in the tray menu). Nothing to type.
+
+On Windows 11 the checkout ships a native docked taskbar weather widget, a Widgets-board provider, and a resizable
+desktop app ([windows/README.md](windows/README.md)). After `install-widget.ps1`, the taskbar widget and desktop
+app track your active fix with live temperature, freeze-risk warnings, rain/nowcast outlook, solar day/night
+progress, interactive RF/Wi-Fi map, Windy radar, and webcams; the Widgets-board card shows the same snapshot via
+**Win+W -> Add widgets -> BeaconFix**.
 
 <details>
 <summary>Requirements, building from a checkout, the hub</summary>
@@ -146,10 +153,11 @@ position anything. More in [docs/ESTIMATION.md](docs/ESTIMATION.md).
 
 Records beacons with the phone's GPS and a smoothed track, mirrors the desktop when you're away from it, catches
 camera passes live, runs the ALPR dash cam, shows Sightings with their images, measures Wi-Fi RTT ranges to the
-desktop, and has a Help screen, widgets, Quick Settings tiles and Android Auto. It also knows when you're not
-going anywhere. Sitting still it turns its own GPS off, slows its scans and the node link down, and stops the
-screens' database work when the screen goes off, then picks it all back up the moment you move (the phone's
-significant-motion sensor wakes it).
+desktop, shows live weather, freeze outlook, solar day/night progress, and embedded Windy radar, adapts into a
+multi-pane workspace on Android Desktop Mode and tablets, and has a Help screen, widgets, Quick Settings tiles and
+Android Auto. It also knows when you're not going anywhere. Sitting still it turns its own GPS off, slows its scans
+and the node link down, and stops the screens' database work when the screen goes off, then picks it all back up the
+moment you move (the phone's significant-motion sensor wakes it).
 
 <p align="center"><img src="docs/img/phone-idle.svg" width="100%" alt="Chart: BeaconFix CPU on a parked phone, 17 % of a core before and 3 % after; GPS held 5.6 of 11.5 hours before and none after"></p>
 

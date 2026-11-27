@@ -69,9 +69,18 @@ qt_add_resources(beaconfix "icons" PREFIX "/" BASE data FILES
 qt_add_resources(beaconfix "signatures" PREFIX "/" BASE data FILES data/signatures/surveillance.json)
 # The ESP32 battery wiring diagram for the Nodes tab (docs/battery-wiring.svg, rendered by tools/render_wiring.py)
 qt_add_resources(beaconfix "hardware" PREFIX "/" BASE data FILES data/hardware/battery-wiring.png)
+# macOS: a menu-bar app bundle (no Dock icon); packaging/macos/install.sh deploys Qt into it and adds the LaunchAgents
+if(APPLE)
+    set_target_properties(beaconfix PROPERTIES MACOSX_BUNDLE TRUE OUTPUT_NAME BeaconFix
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/data/macos/Info.plist.in
+        MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION} MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION})
+endif()
 
 # ── Install ──────────────────────────────────────────────────────────────────
 include(GNUInstallDirs)
+if(APPLE)
+    install(TARGETS beaconfix BUNDLE DESTINATION .)
+else()
 option(BEACONFIX_INSTALL_WIDGET "Install the Plasma widget system-wide (share/plasma/plasmoids)" ON)
 
 install(TARGETS beaconfix RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -105,6 +114,7 @@ endif()
 install(PROGRAMS data/setup-rtt-responder.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/beaconfix)
 install(FILES data/beaconfix-rtt-responder.conf.in data/beaconfix-rtt-responder.service data/90-beaconfix-rtt.nm.conf
         DESTINATION ${CMAKE_INSTALL_DATADIR}/beaconfix)
+endif()
 
 # ── Packaging: cpack -G DEB (or RPM) in the build directory ─────────────────
 set(CPACK_PACKAGE_NAME "beaconfix")

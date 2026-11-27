@@ -491,22 +491,46 @@ def nm_strength_to_dbm(strength):
 
 def wifi_interfaces():
     rc, out, _ = run(["iw", "dev"], timeout=5)
-    return re.findall(r"Interface (\S+)", out) if rc == 0 else []
+    if rc != 0:
+        return []
+    ifs, cur = [], None
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("Interface "):
+            cur = s.split()[1]
+        elif s.startswith("type ") and cur:
+            if s.split()[1] == "managed" and not cur.startswith("mon"):
+                ifs.append(cur)
+            cur = None
+    return ifs
 
 
 def scan_wifi(ifname, can_trigger):
     """Returns (list of BSS dicts, trigger_ok). Uses iw (dBm); falls back to NetworkManager (percent)."""
     trig = False
-    if can_trigger:
-        rc, _, err = run(["iw", "dev", ifname, "scan", "trigger"], timeout=10)
-        trig = rc == 0
-        if not trig and "Operation not permitted" in err:
-            can_trigger = False
-        if trig:
-            time.sleep(4.0)
-    rc, out, _ = run(["iw", "dev", ifname, "scan", "dump"], timeout=15)
-    if rc == 0:
-        return parse_iw_dump(out), trig, can_trigger
+    was_down = False
+    flags_path = f"/sys/class/net/{ifname}/flags"
+    try:
+        with open(flags_path, "r") as fh:
+            was_down = (int(fh.read().strip(), 16) & 0x1) == 0
+    except Exception:
+        pass
+    try:
+        if was_down:
+            run(["ip", "link", "set", ifname, "up"], timeout=5)
+        if can_trigger:
+            rc, _, err = run(["iw", "dev", ifname, "scan", "trigger"], timeout=10)
+            trig = rc == 0
+            if not trig and "Operation not permitted" in err:
+                can_trigger = False
+            if trig:
+                time.sleep(4.0)
+        rc, out, _ = run(["iw", "dev", ifname, "scan", "dump"], timeout=15)
+        if rc == 0:
+            return parse_iw_dump(out), trig, can_trigger
+    finally:
+        if was_down:
+            run(["ip", "link", "set", ifname, "down"], timeout=5)
     try:                                                          # no iw: NetworkManager over D-Bus
         import dbus
         bus = dbus.SystemBus()
@@ -1258,11 +1282,13 @@ class Queue:
 class Desktop:
     """BeaconFix LAN API client: discovery, bearer token, rate budget, feature detection."""
     def __init__(self, url, token_file, links, device):
-        self.configured = url.rstrip("/") if url else ""
+        self.configured = [u.strip().rstrip("/") for u in (url or "").split(",") if u.strip()]
         self.token_file = token_file
         self.links = links
         self.device = device
         self.base = None
+        self.rtt_ms = None
+        self.ranked_neighbors = []
         self.hello = {}
         self.features = set()
         self.unsupported = {}                    # path -> retry-after epoch
@@ -1276,7 +1302,7 @@ class Desktop:
         return t.splitlines()[-1].strip() if t else ""
 
     def _candidates(self):
-        c = [self.configured] if self.configured else []
+        c = list(self.configured)
         rc, out, _ = run(["avahi-browse", "-rtpk", "_beaconfix._tcp"], timeout=8)
         if rc == 0:
             for line in out.splitlines():
@@ -1305,22 +1331,39 @@ class Desktop:
         return http.client.HTTPConnection(host, port, timeout=timeout, source_address=(src, 0) if src else None), src
 
     def discover(self):
+        """Probes all candidate upward neighbors (local Field Server, LAN Desktops, WireGuard relays),
+        measures RTT on /api/v1/hello, and selects the fastest reachable upward neighbor."""
+        reachable = []
         for base in self._candidates():
             try:
-                c, _ = self._conn(base, timeout=5)
+                t0 = time.monotonic()
+                c, _ = self._conn(base, timeout=3)
                 c.request("GET", "/api/v1/hello")
                 r = c.getresponse()
                 body = r.read()
+                rtt_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 if r.status == 200:
                     h = json.loads(body or b"{}")
-                    if h.get("name") == "BeaconFix" and h.get("kind", "desktop") == "desktop":
-                        self.base, self.hello = base, h
-                        self.features = set(h.get("features") or [])
-                        log.info("desktop: %s (BeaconFix %s, %s)", base, h.get("version"), h.get("hostname"))
-                        return True
+                    if h.get("name") == "BeaconFix" and h.get("kind", "desktop") in ("desktop", "field_server", "main_server", "hub"):
+                        reachable.append((rtt_ms, base, h))
             except (OSError, ValueError, http.client.HTTPException) as ex:
                 log.debug("desktop: %s: %s", base, ex)
+        reachable.sort(key=lambda item: item[0])
+        self.ranked_neighbors = [
+            {"url": b, "rttMs": rtt, "hostname": h.get("hostname"), "role": h.get("role", h.get("kind", "desktop"))}
+            for rtt, b, h in reachable
+        ]
+        if reachable:
+            best_rtt, best_base, best_h = reachable[0]
+            changed = (best_base != self.base)
+            self.base, self.rtt_ms, self.hello = best_base, best_rtt, best_h
+            self.features = set(best_h.get("features") or [])
+            if changed:
+                log.info("upward neighbor: selected fastest %s (%.1f ms RTT, role=%s, BeaconFix %s, %s) out of %d reachable",
+                         best_base, best_rtt, best_h.get("role", "desktop"), best_h.get("version"), best_h.get("hostname"), len(reachable))
+            return True
         self.base = None
+        self.rtt_ms = None
         return False
 
     def identity_id(self):
@@ -1433,17 +1476,51 @@ class Agent:
         if not self.wifi_on:
             return
         ifs = wifi_interfaces()
-        ifname = ifs[0] if self.wifi_if == "auto" and ifs else self.wifi_if
-        if not ifname:
+        if self.wifi_if in ("auto", "all"):
+            target_ifs = ifs
+        else:
+            target_ifs = [x.strip() for x in self.wifi_if.split(",") if x.strip()]
+        if not target_ifs:
             return
         t_scan = time.time()
-        bss, trig, self.can_trigger = scan_wifi(ifname, self.can_trigger)
+        bss = []
+        any_trig = False
+        for ifname in target_ifs:
+            b_list, trig, self.can_trigger = scan_wifi(ifname, self.can_trigger)
+            any_trig = any_trig or trig
+            bss.extend(b_list)
         with self.lock:
             fix = self.avg.best_fix()
-        self.last_scan = {"count": len(bss), "time": iso_utc(t_scan), "trigger": trig}
+        self.last_scan = {"count": len(bss), "time": iso_utc(t_scan), "trigger": any_trig, "interfaces": target_ifs}
+        # Periodically refresh the passive Test-Network Security Auditor report (~every 60s)
+        if getattr(self, "_last_net_test", 0.0) + 60.0 < t_scan:
+            self._last_net_test = t_scan
+            tester = "/usr/local/lib/beaconfix/beaconfix-net-tester.py"
+            if os.path.exists(tester):
+                try:
+                    subprocess.Popen(["/usr/bin/python3", tester, "--run", "--passive"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception:
+                    pass
+        if not fix:
+            # Fall back to the local desktop's surveyed anchor/gnss fix when no local gpsd receiver is attached
+            cached_anchor = getattr(self, "_anchor_fix", None)
+            if not cached_anchor or t_scan - cached_anchor.get("fetched_at", 0) > 60.0:
+                st_loc, js_loc = self.desk.call("GET", "/api/v1/location")
+                if st_loc == 200 and js_loc.get("valid") and js_loc.get("source") in ("anchor", "gnss"):
+                    cached_anchor = {
+                        "lat": float(js_loc["lat"]),
+                        "lon": float(js_loc["lon"]),
+                        "acc": float(js_loc.get("accuracy", 3.0)),
+                        "source": js_loc["source"],
+                        "t": t_scan,
+                        "fetched_at": t_scan,
+                    }
+                    self._anchor_fix = cached_anchor
+            fix = cached_anchor
         if not fix or fix["acc"] > 15.0:
             return
-        max_age = 8000 if trig else 20000
+        max_age = 8000 if any_trig else 20000
         rows = []
         now_ = time.time()
         for k in [k for k, v in self.seen_obs.items() if now_ - v > 900]:
@@ -1601,7 +1678,7 @@ class Agent:
               "lastParked": last and {"lat": round(last["lat"], 8), "lon": round(last["lon"], 8), "sigmaH": round(last["sigmaH"], 2), "durationS": int(last["durationS"])},
               "wifi": self.last_scan, "ble": self.ble and {"advertising": self.ble.adv_ok, "scanning": self.ble.scan_ok, "identity": bool(self.ble.identity), "error": self.ble.error,
                                   "txPower": self.ble.tx if self.ble.tx_settable else None, "txPowerConfirmed": self.ble.tx_confirmed},
-              "desktop": {"url": self.desk.base, "lastOk": self.desk.last_ok and iso_utc(self.desk.last_ok), "error": self.desk.last_error, "features": sorted(self.desk.features)},
+              "desktop": {"url": self.desk.base, "rttMs": self.desk.rtt_ms, "role": self.desk.hello.get("role", "desktop"), "rankedNeighbors": self.desk.ranked_neighbors, "lastOk": self.desk.last_ok and iso_utc(self.desk.last_ok), "error": self.desk.last_error, "features": sorted(self.desk.features)},
               "queue": {"obs": self.queue.count("obs"), "fixes": self.queue.count("fixes")}, "links": self.links.state, "stats": self.stats}
         try:
             os.makedirs(self.run_dir, exist_ok=True)

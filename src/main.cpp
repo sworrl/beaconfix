@@ -41,6 +41,7 @@
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QLockFile>
 
 static const char *SVC  = "org.sworrl.BeaconFix";
 static const char *PATH = "/org/sworrl/BeaconFix";
@@ -71,9 +72,10 @@ int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; ++i) {
         if (qstrcmp(argv[i], "--server") == 0) return hubMain(argc, argv);
-        if (qstrcmp(argv[i], "--node") == 0) return nodeMain(argc, argv);
+        if (qstrcmp(argv[i], "--node") == 0 || qstrcmp(argv[i], "--field-server") == 0) return nodeMain(argc, argv);
     }
     QApplication app(argc, argv);
+    preferOpenSslTls();
     QCoreApplication::setOrganizationName(QStringLiteral("sworrl"));
     QCoreApplication::setApplicationName(QStringLiteral("beaconfix"));
     QCoreApplication::setApplicationVersion(QStringLiteral(BEACONFIX_VERSION));
@@ -717,6 +719,27 @@ int main(int argc, char **argv)
 
     // ── the hub link (docs/SECURE-API.md): through the running tray, which owns the database ──
     if (p.isSet(enrollOpt) || p.isSet(hubOpt) || p.isSet(hubSyncOpt) || p.isSet(hubForget)) {
+        if (!bus.isConnected()) {   // no session bus (macOS): enrol / show the link on the database directly, with the tray stopped
+            if (p.isSet(hubSyncOpt) || p.isSet(hubForget)) { fprintf(stderr, "beaconfix: without a session bus only --enroll and --hub work here (the tray syncs by itself)\n"); return 1; }
+            QLockFile trayLock(Locator::stateDir() + QStringLiteral("/tray.lock"));
+            if (!trayLock.tryLock(100)) { fprintf(stderr, "beaconfix: the tray is running and owns the database — stop it first (launchctl bootout gui/$(id -u)/org.sworrl.beaconfix.tray)\n"); return 1; }
+            Locator loc(false);
+            if (!loc.mapDb() || !loc.mapDb()->isOpen() || loc.mapDb()->readOnly()) { fprintf(stderr, "beaconfix: the map database cannot be opened: %s\n", loc.mapDb() ? qPrintable(loc.mapDb()->error()) : ""); return 1; }
+            HubClient hc(&loc);
+            int rc = 0;
+            if (p.isSet(enrollOpt)) {
+                QEventLoop loop; QJsonObject res; bool ok = false;
+                hc.enroll(p.value(enrollOpt).trimmed(), p.value(enrollName).trimmed(), [&](bool k, const QJsonObject &o) { ok = k; res = o; loop.quit(); });
+                if (res.isEmpty()) { QTimer::singleShot(60000, &loop, &QEventLoop::quit); loop.exec(); }
+                if (!ok) { fprintf(stderr, "beaconfix: enrolment failed: %s\n", qPrintable(res["error"].toString(QStringLiteral("timed out")))); rc = 1; }
+                else out << "Enrolled with " << res["url"].toString() << " as " << res["name"].toString() << " (" << res["kind"].toString() << ")\n  device   " << res["deviceId"].toString()
+                         << "\n  hub key  " << res["fingerprint"].toString() << " (pinned)\nStart the tray: it syncs with the hub from then on.\n";
+            }
+            if (p.isSet(hubOpt)) out << QJsonDocument(hc.statusJson()).toJson(QJsonDocument::Indented);
+            out.flush();
+            loc.mapDb()->flush();
+            return rc;
+        }
         QDBusInterface iface(SVC, PATH, SVC, bus);
         if (!iface.isValid()) { fprintf(stderr, "beaconfix: no running instance and D-Bus activation failed\n"); return 1; }
         iface.setTimeout(320000);
@@ -747,8 +770,13 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    // Single instance: hand off to a running one
-    if (!bus.registerService(SVC)) {
+    // Single instance: hand off to a running one. Without a session bus (macOS) a lock file in the state dir does it
+    static QLockFile *instanceLock = nullptr;
+    if (!bus.isConnected()) {
+        instanceLock = new QLockFile(Locator::stateDir() + QStringLiteral("/tray.lock"));
+        instanceLock->setStaleLockTime(0);
+        if (!instanceLock->tryLock(100)) { fprintf(stderr, "beaconfix: another instance is running\n"); return 0; }
+    } else if (!bus.registerService(SVC)) {
         if (qEnvironmentVariableIsSet("BEACONFIX_DEBUG")) fprintf(stderr, "beaconfix: another instance owns %s (%s) — handing off\n", SVC, qPrintable(bus.lastError().message()));
         QDBusInterface iface(SVC, PATH, SVC, bus);
         if (!p.isSet(tray)) iface.call(QStringLiteral("ShowWindow"));
@@ -756,7 +784,7 @@ int main(int argc, char **argv)
     }
 
     auto *loc = new Locator(false, &app);
-    bus.registerObject(PATH, loc, QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllProperties | QDBusConnection::ExportAllSignals);
+    if (bus.isConnected()) bus.registerObject(PATH, loc, QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllProperties | QDBusConnection::ExportAllSignals);
 
     auto *tiles = new TileSource(&app);
     if (tiles->listen()) loc->setTileBase(tiles->baseUrl());   // the Plasma widget fetches its map from here
@@ -778,6 +806,11 @@ int main(int argc, char **argv)
     QObject::connect(&trayIcon, &Tray::openWindowRequested, &app, showWin);
     QObject::connect(&trayIcon, &Tray::openIdentityRequested, &app, [&win] { win.showIdentity(); });
     QObject::connect(&trayIcon, &Tray::openEmergencyRequested, &app, [&win] { win.showEmergency(); });
+    QObject::connect(&trayIcon, &Tray::openRfLabRequested, &app, [&win] { win.showRfLab(); });
+    QObject::connect(&trayIcon, &Tray::runRfAuditRequested, &app, [&win](bool passive) { win.runRfAudit(passive); });
+    QObject::connect(&trayIcon, &Tray::activeAuditorNodeRequested, &app, [&win](const QString &nodeId) { win.setActiveAuditorNode(nodeId, true); });
+    QObject::connect(&trayIcon, &Tray::idempotentLoopToggled, &app, [&win](bool enabled) { win.setIdempotentLoopEnabled(enabled); });
+    QObject::connect(&trayIcon, &Tray::openDeliverableRequested, &app, [&win](bool pdf) { win.openClientDeliverable(pdf); });
     QObject::connect(loc, &Locator::showWindowRequested, &app, showWin);
     QObject::connect(loc, &Locator::plateEventOpenRequested, &app, [&win](const QString &uid) { win.showPlateEvent(uid); });   // a sighting's Details
     // Linking (docs/LINKING.md): the tray / Devices entry and every mDNS request open the Link dialog (code + Link / Reject)

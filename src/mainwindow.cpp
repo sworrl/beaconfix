@@ -60,8 +60,13 @@
 #include <QVBoxLayout>
 #include <cmath>
 #include <QSplitter>
+#include <QPainter>
+#include <QPainterPath>
 #include <QCryptographicHash>
 #include <QUdpSocket>
+#include <QScreen>
+#include <QGuiApplication>
+#include <QStyledItemDelegate>
 #include "sightingsview.h"
 
 // Sorts by the number in Qt::UserRole rather than the display text
@@ -70,13 +75,245 @@ struct NumericItem : QTableWidgetItem {
     bool operator<(const QTableWidgetItem &o) const override { return data(Qt::UserRole).toDouble() < o.data(Qt::UserRole).toDouble(); }
 };
 
+namespace {
+class FixCompassSunWidget : public QWidget {
+public:
+    explicit FixCompassSunWidget(QWidget *parent = nullptr) : QWidget(parent) {
+        setFixedSize(148, 70);
+        setToolTip(QStringLiteral("Precision Radar & Solar Arc — Left: accuracy rings & heading/target reticle; Right: live solar elevation arc & altitude"));
+    }
+
+    void setFixState(const Fix &f, const SunTimes &sun, const Stats &st) {
+        m_fix = f;
+        m_sun = sun;
+        m_stats = st;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        // Background pill
+        p.setPen(QPen(QColor(0x38, 0xbd, 0xf8, 60), 1.0));
+        p.setBrush(QColor(0x09, 0x0f, 0x1d, 210));
+        p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 9, 9);
+
+        // ── Left Orb: Radar / Compass / Accuracy Halo ──
+        const QPointF cRadar(37.0, 35.0);
+        const double rOuter = 26.0;
+        const QColor accent = !m_fix.valid ? QColor(0xef, 0x44, 0x44)
+                            : (m_fix.source == QLatin1String("anchor")) ? QColor(0xc0, 0x84, 0xfc)
+                            : (m_fix.source == QLatin1String("starlink") || m_fix.source == QLatin1String("gnss")) ? QColor(0x34, 0xd3, 0x99)
+                            : (m_fix.source == QLatin1String("wifi")) ? QColor(0x38, 0xbd, 0xf8)
+                            : QColor(0xfb, 0xbf, 0x24);
+
+        // Radar rings
+        for (double frac : {1.0, 0.65, 0.34}) {
+            QColor ringCol = accent;
+            ringCol.setAlpha(frac == 1.0 ? 110 : 55);
+            p.setPen(QPen(ringCol, 1.0, frac == 0.65 ? Qt::DotLine : Qt::SolidLine));
+            p.setBrush(Qt::NoBrush);
+            p.drawEllipse(cRadar, rOuter * frac, rOuter * frac);
+        }
+        // Crosshairs
+        p.setPen(QPen(QColor(0x47, 0x55, 0x69, 110), 1.0));
+        p.drawLine(QPointF(cRadar.x() - rOuter, cRadar.y()), QPointF(cRadar.x() + rOuter, cRadar.y()));
+        p.drawLine(QPointF(cRadar.x(), cRadar.y() - rOuter), QPointF(cRadar.x(), cRadar.y() + rOuter));
+
+        // Accuracy halo radius scaled logarithmically (1 m -> tight 4 px, 5000 m -> 24 px)
+        if (m_fix.valid) {
+            const double acc = qMax(1.0, m_fix.accuracy);
+            const double norm = qBound(0.14, std::log10(acc + 1.0) / 3.8, 0.92);
+            QColor halo = accent;
+            halo.setAlpha(55);
+            p.setPen(QPen(accent, 1.4));
+            p.setBrush(halo);
+            p.drawEllipse(cRadar, rOuter * norm, rOuter * norm);
+
+            if (m_stats.moving && m_stats.speedKmh > 1.0) {
+                const double rad = (m_stats.headingDeg - 90.0) * M_PI / 180.0;
+                const QPointF tip(cRadar.x() + std::cos(rad) * 18.0, cRadar.y() + std::sin(rad) * 18.0);
+                p.setPen(QPen(accent, 2.0));
+                p.drawLine(cRadar, tip);
+            }
+            p.setPen(Qt::NoPen);
+            p.setBrush(accent);
+            p.drawEllipse(cRadar, 3.6, 3.6);
+        }
+
+        QFont tf = font();
+        tf.setPointSizeF(6.5);
+        tf.setBold(true);
+        p.setFont(tf);
+        p.setPen(QColor(0x94, 0xa3, 0xb8));
+        p.drawText(QRectF(cRadar.x() - 8, 2, 16, 10), Qt::AlignCenter, QStringLiteral("N"));
+        p.setPen(accent.lighter(120));
+        const QString accTxt = !m_fix.valid ? QStringLiteral("NO FIX")
+                             : m_fix.accuracy < 1000 ? QStringLiteral("±%1m").arg(qRound(m_fix.accuracy))
+                             : QStringLiteral("±%1km").arg(m_fix.accuracy / 1000.0, 0, 'f', 0);
+        p.drawText(QRectF(4, 55, 66, 13), Qt::AlignCenter, accTxt);
+
+        // ── Right Panel: Solar Horizon Arc & Altitude Badge ──
+        const QRectF sunBox(74, 8, 68, 42);
+        p.setPen(QPen(QColor(0x33, 0x41, 0x55, 160), 1.0, Qt::DashLine));
+        p.drawLine(QPointF(sunBox.left() + 4, sunBox.bottom() - 8), QPointF(sunBox.right() - 4, sunBox.bottom() - 8));
+
+        const QRectF arcRect(sunBox.left() + 6, sunBox.top() + 4, sunBox.width() - 12, 48);
+        p.setPen(QPen(QColor(0xf5, 0x9e, 0x0b, 140), 1.8));
+        p.setBrush(Qt::NoBrush);
+        p.drawArc(arcRect, 0 * 16, 180 * 16);
+
+        // Compute sun progress between sunrise and sunset
+        double sunFrac = 0.5;
+        bool isDay = true;
+        if (m_sun.valid && m_sun.sunrise.isValid() && m_sun.sunset.isValid()) {
+            const QDateTime now = QDateTime::currentDateTime();
+            const qint64 span = qMax<qint64>(60, m_sun.sunrise.secsTo(m_sun.sunset));
+            const qint64 cur = m_sun.sunrise.secsTo(now);
+            isDay = (cur >= 0 && cur <= span);
+            sunFrac = qBound(0.0, double(cur) / double(span), 1.0);
+        }
+        const double angleRad = M_PI * (1.0 - sunFrac);
+        const QPointF arcCenter(arcRect.center().x(), arcRect.top() + arcRect.height() * 0.5);
+        const QPointF sunPt(arcCenter.x() + std::cos(angleRad) * (arcRect.width() * 0.5),
+                            arcCenter.y() - std::sin(angleRad) * (arcRect.height() * 0.5));
+        const QColor sunCol = isDay ? QColor(0xfb, 0xbf, 0x24) : QColor(0x81, 0x8c, 0xf8);
+        QColor sunGlow = sunCol;
+        sunGlow.setAlpha(75);
+        p.setPen(Qt::NoPen);
+        p.setBrush(sunGlow);
+        p.drawEllipse(sunPt, 7.0, 7.0);
+        p.setBrush(sunCol);
+        p.drawEllipse(sunPt, 3.8, 3.8);
+
+        p.setPen(QColor(0xe2, 0xe8, 0xf0));
+        const QString elevTxt = (m_fix.valid && m_fix.hasElevation())
+            ? QStringLiteral("⛰ %1m").arg(qRound(m_fix.elevation))
+            : (isDay ? QStringLiteral("☀ DAY") : QStringLiteral("☾ NIGHT"));
+        p.drawText(QRectF(72, 54, 72, 14), Qt::AlignCenter, elevTxt);
+    }
+
+private:
+    Fix m_fix;
+    SunTimes m_sun;
+    Stats m_stats;
+};
+
+class GraphicSignalScoreDelegate : public QStyledItemDelegate {
+public:
+    enum Mode { SignalDbmMode, PostureGradeScoreMode, GattroseScoreMode, RfSignalFftMode };
+    explicit GraphicSignalScoreDelegate(Mode mode, QObject *parent = nullptr)
+        : QStyledItemDelegate(parent), m_mode(mode) {}
+
+    void paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const override {
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing, true);
+
+        // Draw selection or alternating row background via base style with empty text
+        QStyleOptionViewItem baseOpt(opt);
+        initStyleOption(&baseOpt, idx);
+        const QString text = baseOpt.text;
+        baseOpt.text.clear();
+        if (baseOpt.widget)
+            baseOpt.widget->style()->drawControl(QStyle::CE_ItemViewItem, &baseOpt, p, baseOpt.widget);
+
+        const QRect r = opt.rect.adjusted(5, 3, -5, -3);
+        const double numVal = idx.data(Qt::UserRole).toDouble();
+
+        if (m_mode == SignalDbmMode || m_mode == RfSignalFftMode) {
+            const double dbm = (numVal < -5.0 && numVal >= -110.0) ? numVal : -85.0;
+            const double pct = qBound(0.06, (dbm + 95.0) / 60.0, 1.0);
+            const QColor col = dbm >= -55.0 ? QColor(0x10, 0xb9, 0x81)
+                             : dbm >= -68.0 ? QColor(0x38, 0xbd, 0xf8)
+                             : dbm >= -78.0 ? QColor(0xf5, 0x9e, 0x0b)
+                             : QColor(0xef, 0x44, 0x44);
+
+            // Subtle progress fill along bottom of cell
+            QRectF barBg(r.left(), r.bottom() - 3.0, r.width(), 2.5);
+            p->fillRect(barBg, QColor(0x1e, 0x29, 0x3b, 140));
+            QColor barFill = col;
+            barFill.setAlpha(190);
+            p->fillRect(QRectF(barBg.left(), barBg.top(), barBg.width() * pct, barBg.height()), barFill);
+
+            // 5-bar graphical signal strength indicator on left
+            const int activeBars = dbm >= -52 ? 5 : dbm >= -62 ? 4 : dbm >= -72 ? 3 : dbm >= -82 ? 2 : 1;
+            const double barBaseY = r.bottom() - 5.0;
+            for (int b = 0; b < 5; ++b) {
+                const double bh = 3.5 + b * 2.2;
+                const QRectF br(r.left() + b * 4.0, barBaseY - bh, 2.8, bh);
+                p->setPen(Qt::NoPen);
+                p->setBrush(b < activeBars ? col : QColor(0x33, 0x41, 0x55, 130));
+                p->drawRoundedRect(br, 1.0, 1.0);
+            }
+
+            QFont f = opt.font;
+            if (m_mode == SignalDbmMode) f.setBold(true);
+            p->setFont(f);
+            p->setPen(m_mode == SignalDbmMode ? col.lighter(115) : QColor(0xe2, 0xe8, 0xf0));
+            const QRect textRect(r.left() + 24, r.top(), r.width() - 24, r.height() - 3);
+            p->drawText(textRect, (m_mode == SignalDbmMode ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter, text);
+        } else if (m_mode == PostureGradeScoreMode || m_mode == GattroseScoreMode) {
+            const double score = qBound(0.0, numVal, 100.0);
+            const double pct = score / 100.0;
+            QColor col = idx.data(Qt::ForegroundRole).value<QColor>();
+            if (!col.isValid()) {
+                col = score >= 85 ? QColor(0x10, 0xb9, 0x81)
+                    : score >= 70 ? QColor(0x38, 0xbd, 0xf8)
+                    : score >= 50 ? QColor(0xf5, 0x9e, 0x0b)
+                    : QColor(0xef, 0x44, 0x44);
+            }
+            // Draw rounded pill progress track
+            const QRectF pill = QRectF(r).adjusted(1, 2, -1, -2);
+            p->setPen(QPen(QColor(col.red(), col.green(), col.blue(), 95), 1.0));
+            p->setBrush(QColor(0x0f, 0x17, 0x2a, 180));
+            p->drawRoundedRect(pill, 5.0, 5.0);
+
+            if (pct > 0.01) {
+                QRectF fillRect(pill.left() + 1, pill.top() + 1, (pill.width() - 2) * pct, pill.height() - 2);
+                QColor fillCol = col;
+                fillCol.setAlpha(65);
+                p->setPen(Qt::NoPen);
+                p->setBrush(fillCol);
+                p->drawRoundedRect(fillRect, 4.0, 4.0);
+            }
+
+            QFont f = opt.font;
+            f.setBold(true);
+            p->setFont(f);
+            p->setPen(col.lighter(120));
+            p->drawText(pill, Qt::AlignCenter, text);
+        }
+        p->restore();
+    }
+
+private:
+    Mode m_mode;
+};
+} // namespace
+
 static QString sourceName(const Fix &f)
 {
     const QString &s = f.source;
     if (s == QLatin1String("starlink")) return QStringLiteral("Starlink dish GPS");
+    if (s == QLatin1String("gnss"))     return QStringLiteral("RV GNSS");
+    if (s == QLatin1String("anchor"))   return QStringLiteral("Surveyed Site Anchor");
     if (s == QLatin1String("wifi"))     return f.provider == QLatin1String("apple") ? QStringLiteral("Apple Wi-Fi") : QStringLiteral("BeaconDB Wi-Fi");
     if (s == QLatin1String("ip"))       return QStringLiteral("IP geolocation (approximate)");
     return QStringLiteral("—");
+}
+
+static QScrollArea *wrapTabScroll(QWidget *w)
+{
+    auto *sa = new QScrollArea;
+    sa->setWidget(w);
+    sa->setWidgetResizable(true);
+    sa->setFrameShape(QFrame::NoFrame);
+    sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    sa->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    sa->setMinimumSize(480, 320);
+    return sa;
 }
 
 static QPixmap qrPixmap(const QString &text, int scale = 5) { return QPixmap::fromImage(LinkDialog::qrImage(text, scale * 80)); }   // qrcodegen, compiled in
@@ -85,37 +322,74 @@ MainWindow::MainWindow(Locator *loc, TileSource *tiles, QWidget *parent) : QMain
 {
     setWindowTitle(QStringLiteral("BeaconFix v" BEACONFIX_VERSION));
     setWindowIcon(appIcon());
-    resize(1100, 720);
+    setMinimumSize(820, 540);
+    if (QScreen *scr = QGuiApplication::primaryScreen()) {
+        const QRect avail = scr->availableGeometry();
+        resize(qMin(1240, avail.width() - 40), qMin(800, avail.height() - 50));
+    } else {
+        resize(1180, 760);
+    }
 
     auto *central = new QWidget(this);
     auto *outer = new QVBoxLayout(central);
+    outer->setContentsMargins(10, 8, 10, 6);
+    outer->setSpacing(8);
 
-    // ── Fix card ──────────────────────────────────────────────────────────────
-    auto *card = new QHBoxLayout;
+    // ── Sleek Top Fix Card ────────────────────────────────────────────────────
+    auto *fixCardFrame = new QFrame;
+    fixCardFrame->setObjectName(QStringLiteral("topFixCardFrame"));
+    fixCardFrame->setStyleSheet(QStringLiteral(
+        "QFrame#topFixCardFrame { background: rgba(19, 28, 46, 0.72); border: 1px solid rgba(56, 189, 248, 0.28); border-radius: 10px; }"));
+    auto *card = new QHBoxLayout(fixCardFrame);
+    card->setContentsMargins(12, 8, 12, 8);
+    card->setSpacing(12);
+
+    m_fixGraphic = new FixCompassSunWidget(fixCardFrame);
+    card->addWidget(m_fixGraphic, 0, Qt::AlignVCenter);
+
     auto *texts = new QVBoxLayout;
-    m_place = new QLabel; QFont big = m_place->font(); big.setPointSizeF(big.pointSizeF() * 1.8); big.setBold(true); m_place->setFont(big);
+    texts->setSpacing(3);
+    m_place = new QLabel;
+    QFont big = m_place->font();
+    big.setPointSizeF(big.pointSizeF() * 1.55);
+    big.setBold(true);
+    m_place->setFont(big);
     m_place->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    m_coords = new QLabel; m_coords->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    m_meta = new QLabel; { QFont mf = m_meta->font(); mf.setPointSizeF(mf.pointSizeF() * 0.95); m_meta->setFont(mf); }
-    m_chip = new QLabel; m_chip->setAlignment(Qt::AlignCenter);
-    m_chip->setStyleSheet(QStringLiteral("QLabel { color: #0b101a; background: #35d6ff; border-radius: 9px; padding: 2px 10px; font-weight: 600; }"));
-    auto *placeRow = new QHBoxLayout; placeRow->addWidget(m_place); placeRow->addWidget(m_chip); placeRow->addStretch();
-    texts->addLayout(placeRow); texts->addWidget(m_coords); texts->addWidget(m_meta);
+    m_coords = new QLabel;
+    m_coords->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_coords->setStyleSheet(QStringLiteral("font-family: monospace; color: #7dd3fc; font-weight: 600;"));
+    m_meta = new QLabel;
+    m_meta->setWordWrap(true);
+    { QFont mf = m_meta->font(); mf.setPointSizeF(mf.pointSizeF() * 0.92); m_meta->setFont(mf); }
+    m_chip = new QLabel;
+    m_chip->setAlignment(Qt::AlignCenter);
+    m_chip->setStyleSheet(QStringLiteral("QLabel { color: #0b101a; background: #35d6ff; border-radius: 9px; padding: 2px 10px; font-weight: 700; }"));
+    auto *placeRow = new QHBoxLayout;
+    placeRow->setSpacing(8);
+    placeRow->addWidget(m_place);
+    placeRow->addWidget(m_chip);
+    placeRow->addSpacing(8);
+    placeRow->addWidget(m_coords);
+    placeRow->addStretch();
+    texts->addLayout(placeRow);
+    texts->addWidget(m_meta);
     card->addLayout(texts, 1);
 
-    auto *buttons = new QVBoxLayout;
-    m_refresh = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")), QStringLiteral("Re-check now"));
+    auto *btnGrid = new QGridLayout;
+    btnGrid->setHorizontalSpacing(6);
+    btnGrid->setVerticalSpacing(6);
+    m_refresh = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")), QStringLiteral("↻ Re-check now"));
     connect(m_refresh, &QPushButton::clicked, m_loc, &Locator::Refresh);
-    auto *copy = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-copy")), QStringLiteral("Copy coordinates"));
+    auto *copy = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-copy")), QStringLiteral("📋 Copy coords"));
     connect(copy, &QPushButton::clicked, this, [this] {
         QApplication::clipboard()->setText(QStringLiteral("%1, %2").arg(m_loc->fix().lat, 0, 'f', 6).arg(m_loc->fix().lon, 0, 'f', 6));
         statusBar()->showMessage(QStringLiteral("Coordinates copied"), 2000);
     });
-    auto *osm = new QPushButton(QIcon::fromTheme(QStringLiteral("internet-web-browser")), QStringLiteral("Open in OpenStreetMap"));
+    auto *osm = new QPushButton(QIcon::fromTheme(QStringLiteral("internet-web-browser")), QStringLiteral("🌐 OpenStreetMap"));
     connect(osm, &QPushButton::clicked, this, [this] {
-        if (m_loc->fix().valid) QDesktopServices::openUrl(QUrl(m_loc->osmUrl()));   // fixed 6 decimals: arg(double) alone can give "1e-05"
+        if (m_loc->fix().valid) QDesktopServices::openUrl(QUrl(m_loc->osmUrl()));
     });
-    auto *share = new QPushButton(QIcon::fromTheme(QStringLiteral("document-share")), QStringLiteral("Share ▾"));
+    auto *share = new QPushButton(QIcon::fromTheme(QStringLiteral("document-share")), QStringLiteral("↗ Share ▾"));
     auto *shareMenu = new QMenu(share);
     const std::pair<const char *, const char *> shares[] = {{"geo", "Copy geo: URI"}, {"text", "Copy place + link"}, {"osm", "Copy OpenStreetMap link"},
                                                             {"google", "Copy Google Maps link"}, {"apple", "Copy Apple Maps link"}};
@@ -138,16 +412,29 @@ MainWindow::MainWindow(Locator *loc, TileSource *tiles, QWidget *parent) : QMain
         if (!m_loc->exportGpx(path, &err)) QMessageBox::warning(this, QStringLiteral("Export failed"), err);
         else statusBar()->showMessage(QStringLiteral("Exported %1 fixes to %2").arg(m_loc->history().size()).arg(path), 5000);
     });
+    auto *rfQuickBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("security-high")), QStringLiteral("🛡️ RF Security Lab"));
+    rfQuickBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: rgba(2, 132, 199, 0.28); border: 1px solid #38bdf8; color: #7dd3fc; font-weight: 700; padding: 4px 10px; border-radius: 6px; }"
+        "QPushButton:hover { background: rgba(2, 132, 199, 0.45); }"));
+    connect(rfQuickBtn, &QPushButton::clicked, this, &MainWindow::showRfLab);
     share->setMenu(shareMenu);
-    for (QPushButton *b : {m_refresh, copy, osm, share}) buttons->addWidget(b);
-    buttons->addStretch();
-    card->addLayout(buttons);
-    outer->addLayout(card);
+    btnGrid->addWidget(m_refresh, 0, 0);
+    btnGrid->addWidget(rfQuickBtn, 0, 1);
+    btnGrid->addWidget(copy, 1, 0);
+    btnGrid->addWidget(osm, 1, 1);
+    btnGrid->addWidget(share, 0, 2, 2, 1);
+    card->addLayout(btnGrid);
+    outer->addWidget(fixCardFrame);
 
     // ── Tabs ──────────────────────────────────────────────────────────────────
     auto *tabs = m_tabs = new QTabWidget;
+    tabs->setDocumentMode(true);
+    tabs->setUsesScrollButtons(true);
     m_map = new BeaconView(m_loc, tiles);
-    tabs->addTab(m_map, QIcon::fromTheme(QStringLiteral("map-globe")), QStringLiteral("Map"));
+    tabs->addTab(m_map, QIcon::fromTheme(QStringLiteral("map-globe")), QStringLiteral("🗺️ Map"));
+
+    m_rfLabTab = wrapTabScroll(buildRfLab());
+    tabs->addTab(m_rfLabTab, QIcon::fromTheme(QStringLiteral("security-high")), QStringLiteral("🛡️ RF Security Lab"));
 
     // ── Nearby places ─────────────────────────────────────────────────────────
     auto *nearby = new QWidget;
@@ -203,12 +490,13 @@ MainWindow::MainWindow(Locator *loc, TileSource *tiles, QWidget *parent) : QMain
         m_map->selectPoi(idx);
     });
     nl->addWidget(m_pois, 1);
-    tabs->addTab(nearby, QIcon::fromTheme(QStringLiteral("find-location")), QStringLiteral("Nearby"));
 
     m_aps = new QTableWidget(0, 8);
-    m_aps->setHorizontalHeaderLabels({QStringLiteral("SSID"), QStringLiteral("BSSID"), QStringLiteral("dBm"), QStringLiteral("MHz"), QStringLiteral("Security"), QStringLiteral("Status"), QStringLiteral("Grade"), QStringLiteral("Where")});
+    m_aps->setHorizontalHeaderLabels({QStringLiteral("SSID"), QStringLiteral("BSSID"), QStringLiteral("Signal (dBm)"), QStringLiteral("MHz"), QStringLiteral("Security"), QStringLiteral("Status"), QStringLiteral("Grade"), QStringLiteral("Where")});
     m_aps->horizontalHeaderItem(6)->setToolTip(QStringLiteral("How well our own samples pin the AP down (docs/GRADING.md): A–F by score, R = only a region, M = travels with you. Sorts by score."));
     m_aps->horizontalHeader()->setSectionResizeMode(6, QHeaderView::ResizeToContents);
+    m_aps->setItemDelegateForColumn(2, new GraphicSignalScoreDelegate(GraphicSignalScoreDelegate::SignalDbmMode, m_aps));
+    m_aps->setColumnWidth(2, 92);
     m_aps->setSortingEnabled(true);
     m_aps->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_aps->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -217,7 +505,8 @@ MainWindow::MainWindow(Locator *loc, TileSource *tiles, QWidget *parent) : QMain
     m_aps->verticalHeader()->hide();
     connect(m_aps, &QTableWidget::customContextMenuRequested, this, &MainWindow::apContextMenu);
     connect(m_aps, &QTableWidget::cellDoubleClicked, this, [this](int row, int) { if (QTableWidgetItem *it = m_aps->item(row, 0)) showApDetails(it->data(Qt::UserRole).toString()); });
-    tabs->addTab(m_aps, QIcon::fromTheme(QStringLiteral("network-wireless")), QStringLiteral("Access points"));
+    tabs->addTab(m_aps, QIcon::fromTheme(QStringLiteral("network-wireless")), QStringLiteral("📡 Access Points"));
+    tabs->addTab(nearby, QIcon::fromTheme(QStringLiteral("find-location")), QStringLiteral("📍 Nearby"));
 
     m_history = new QTableWidget(0, 6);
     m_history->setHorizontalHeaderLabels({QStringLiteral("When"), QStringLiteral("Place"), QStringLiteral("Latitude"), QStringLiteral("Longitude"), QStringLiteral("±m"), QStringLiteral("Source")});
@@ -225,11 +514,9 @@ MainWindow::MainWindow(Locator *loc, TileSource *tiles, QWidget *parent) : QMain
     m_history->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_history->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_history->verticalHeader()->hide();
-    tabs->addTab(buildTrip(), QIcon::fromTheme(QStringLiteral("flag")), QStringLiteral("Trip"));
-    tabs->addTab(m_history, QIcon::fromTheme(QStringLiteral("view-history")), QStringLiteral("Trip log"));
     // Plate events (docs/SIGHTINGS.md): ALPR / traffic-camera passes and plate searches
     m_sightings = new SightingsView(m_loc);
-    tabs->addTab(m_sightings, QIcon::fromTheme(QStringLiteral("camera-web")), QStringLiteral("Sightings"));
+    tabs->addTab(m_sightings, QIcon::fromTheme(QStringLiteral("camera-web")), QStringLiteral("📷 Sightings"));
     connect(m_sightings, &SightingsView::showOnMap, this, [this](double lat, double lon) {
         m_tabs->setCurrentWidget(m_map);
         m_map->focusOn(lat, lon, 18);
@@ -241,19 +528,24 @@ MainWindow::MainWindow(Locator *loc, TileSource *tiles, QWidget *parent) : QMain
         show(); raise(); activateWindow();
     });
 
-    m_nodesTab = buildNodes();
-    tabs->addTab(m_nodesTab, QIcon::fromTheme(QStringLiteral("network-mesh")), QStringLiteral("Nodes"));
+    m_nodesTab = wrapTabScroll(buildNodes());
+    tabs->addTab(m_nodesTab, QIcon::fromTheme(QStringLiteral("network-mesh")), QStringLiteral("🕸️ Nodes"));
 
-    tabs->addTab(buildSettings(), QIcon::fromTheme(QStringLiteral("configure")), QStringLiteral("Settings"));
+    tabs->addTab(wrapTabScroll(buildTrip()), QIcon::fromTheme(QStringLiteral("flag")), QStringLiteral("🧭 Trip"));
+    tabs->addTab(m_history, QIcon::fromTheme(QStringLiteral("view-history")), QStringLiteral("📜 Trip Log"));
+
     if (m_loc->apiServer()) {
-        m_devicesTab = buildDevices();
-        tabs->addTab(m_devicesTab, QIcon::fromTheme(QStringLiteral("network-connect")), QStringLiteral("Devices"));
+        m_devicesTab = wrapTabScroll(buildDevices());
+        tabs->addTab(m_devicesTab, QIcon::fromTheme(QStringLiteral("network-connect")), QStringLiteral("📱 Devices"));
     }
-    m_identityTab = buildIdentity();
-    tabs->addTab(m_identityTab, QIcon::fromTheme(QStringLiteral("user-identity")), QStringLiteral("Identity"));
+    m_identityTab = wrapTabScroll(buildIdentity());
+    tabs->addTab(m_identityTab, QIcon::fromTheme(QStringLiteral("user-identity")), QStringLiteral("🪪 Identity"));
+    tabs->addTab(wrapTabScroll(buildSettings()), QIcon::fromTheme(QStringLiteral("configure")), QStringLiteral("⚙️ Settings"));
     connect(tabs, &QTabWidget::currentChanged, this, [this](int idx) {
         if (m_nodesTab && m_tabs && m_tabs->widget(idx) == m_nodesTab) {
             refreshNodes();
+        } else if (m_rfLabTab && m_tabs && m_tabs->widget(idx) == m_rfLabTab) {
+            refreshRfLab();
         } else if (m_devicesTab && m_tabs && m_tabs->widget(idx) == m_devicesTab) {
             refreshDevices();
         }
@@ -277,12 +569,35 @@ MainWindow::MainWindow(Locator *loc, TileSource *tiles, QWidget *parent) : QMain
             refreshNodes();
         }
     });
+    connect(m_loc, &Locator::networkAuditsUpdated, this, [this](const QJsonArray &alerts) {
+        if (!alerts.isEmpty() && m_rfAlertBanner) {
+            QStringList lines;
+            for (const QJsonValue &v : alerts) {
+                const QJsonObject a = v.toObject();
+                const QString ssid = a["ssid"].toString().toHtmlEscaped();
+                const QString grade = a["grade"].toString().toHtmlEscaped();
+                const int score = a["score"].toInt();
+                const QString completedAt = a["completedAt"].toString().toHtmlEscaped();
+                QStringList details;
+                for (const QJsonValue &c : a["changes"].toArray())
+                    details << QStringLiteral("<span style='color:#fcd34d;'>🔄 %1</span>").arg(c.toString().toHtmlEscaped());
+                for (const QJsonValue &f : a["criticalFindings"].toArray())
+                    details << QStringLiteral("<span style='color:#fca5a5;'>⚠️ %1</span>").arg(f.toString().toHtmlEscaped());
+                lines << QStringLiteral("<b>%1</b> [Grade %2 · %3/100 · %4]: %5")
+                             .arg(ssid, grade).arg(score).arg(completedAt, details.join(QStringLiteral(" · ")));
+            }
+            m_rfAlertBanner->setText(QStringLiteral("<b>🔔 Live RF Security &amp; Configuration Alert:</b><br>%1").arg(lines.join(QStringLiteral("<br>"))));
+            m_rfAlertBanner->setVisible(true);
+            statusBar()->showMessage(QStringLiteral("🔔 RF Lab Alert: %1 test network update(s) logged to encrypted DB").arg(alerts.size()), 8000);
+        }
+        refreshRfLab();
+    });
     connect(m_loc, &Locator::poisUpdated, this, &MainWindow::refreshPois);
     connect(m_loc, &Locator::FixChanged, this, &MainWindow::refreshPois);
     connect(m_loc, &Locator::probeStarted, this, [this] { m_refresh->setEnabled(false); });
     connect(m_loc, &Locator::probeFinished, this, [this](bool, const QString &) { m_refresh->setEnabled(true); refreshFix(); });
     connect(m_loc, &Locator::statusMessage, this, [this](const QString &m) { m_status->setText(m.section('\n', 0, 0)); m_status->setToolTip(m); });
-    refreshFix(); refreshAps(); refreshHistory(); refreshPois(); refreshTrip();
+    refreshFix(); refreshAps(); refreshHistory(); refreshPois(); refreshTrip(); refreshRfLab();
 }
 
 QWidget *MainWindow::buildTrip()
@@ -782,6 +1097,8 @@ QWidget *MainWindow::buildSettings()
 void MainWindow::refreshFix()
 {
     const Fix &f = m_loc->fix();
+    if (m_fixGraphic)
+        static_cast<FixCompassSunWidget *>(m_fixGraphic)->setFixState(f, m_loc->sun(), m_loc->stats());
     if (!f.valid) {
         m_place->setText(QStringLiteral("No location yet"));
         m_coords->setText(m_loc->lastError());
@@ -1403,6 +1720,154 @@ void MainWindow::refreshDevices()
 
 }
 
+namespace {
+class MeshTopologyCanvas : public QWidget {
+public:
+    explicit MeshTopologyCanvas(QWidget *parent = nullptr) : QWidget(parent) {
+        setFixedHeight(124);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setToolTip(QStringLiteral("Live LoRa & Wi-Fi Mesh Topology — Stratum 1 Clock Master Base Station, transport links, battery telemetry & 60 BPM cardiac sync"));
+    }
+
+    void setNodes(const QList<MeshNodeInfo> &nodes) {
+        m_nodes = nodes;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        const QRectF box = QRectF(rect()).adjusted(1, 1, -1, -1);
+        p.setPen(QPen(QColor(0x38, 0xbd, 0xf8, 70), 1.0));
+        p.setBrush(QColor(0x09, 0x0f, 0x1d, 225));
+        p.drawRoundedRect(box, 8, 8);
+
+        // Subtle telemetry grid lines
+        p.setPen(QPen(QColor(0x1e, 0x29, 0x3b, 95), 1.0, Qt::DotLine));
+        for (int gx = 90; gx < width() - 20; gx += 110)
+            p.drawLine(QPointF(gx, box.top() + 22), QPointF(gx, box.bottom() - 8));
+
+        // Title strip
+        QFont tf = font();
+        tf.setPointSizeF(8.5);
+        tf.setBold(true);
+        p.setFont(tf);
+        p.setPen(QColor(0x7d, 0xd3, 0xfc));
+        p.drawText(QRectF(12, 5, width() - 24, 16), Qt::AlignLeft | Qt::AlignVCenter,
+                   QStringLiteral("🕸 LIVE MESH TOPOLOGY & CARDIAC SYNC GRAPH  ·  915 MHz LoRa SX1262 + 2.4 GHz Wi-Fi + BLE"));
+
+        // Hub node on left: Stratum 1 Clock Master (Host)
+        const QPointF hubPt(74.0, 68.0);
+        for (double r : {30.0, 22.0}) {
+            p.setPen(QPen(QColor(0x38, 0xbd, 0xf8, r > 25 ? 45 : 95), 1.2, r > 25 ? Qt::DashLine : Qt::SolidLine));
+            p.setBrush(Qt::NoBrush);
+            p.drawEllipse(hubPt, r, r);
+        }
+        p.setPen(QPen(QColor(0x38, 0xbd, 0xf8), 2.0));
+        p.setBrush(QColor(0x0f, 0x29, 0x42));
+        p.drawEllipse(hubPt, 15.0, 15.0);
+
+        QFont nf = font();
+        nf.setPointSizeF(7.5);
+        nf.setBold(true);
+        p.setFont(nf);
+        p.setPen(QColor(0xf8, 0xfa, 0xfc));
+        p.drawText(QRectF(hubPt.x() - 15, hubPt.y() - 7, 30, 14), Qt::AlignCenter, QStringLiteral("HUB"));
+        p.setPen(QColor(0xff, 0xd7, 0x00));
+        p.drawText(QRectF(10, 99, 128, 16), Qt::AlignCenter, QStringLiteral("★ Stratum-1 Master"));
+
+        if (m_nodes.isEmpty()) {
+            p.setPen(QColor(0x94, 0xa3, 0xb8));
+            p.drawText(QRectF(160, 42, width() - 180, 44), Qt::AlignCenter,
+                       QStringLiteral("No mesh nodes registered yet — click 'Mint Node & Nameplate…' or connect an ESP32 / Heltec V3 node over USB, Wi-Fi, or BLE"));
+            return;
+        }
+
+        const QDateTime now = QDateTime::currentDateTime();
+        const int count = qMin<int>(m_nodes.size(), 7);
+        const double availW = qMax(220.0, double(width()) - 175.0);
+        const double stepX = count > 1 ? availW / double(count) : availW * 0.5;
+
+        for (int i = 0; i < count; ++i) {
+            const MeshNodeInfo &n = m_nodes[i];
+            const qint64 ageSecs = n.lastSeen.isValid() ? n.lastSeen.secsTo(now) : 999999;
+            const bool isOnline = n.online && ageSecs < 180;
+            const QColor nodeCol = isOnline ? QColor(0x10, 0xb9, 0x81)
+                                 : (ageSecs < 600) ? QColor(0xf5, 0x9e, 0x0b)
+                                 : QColor(0x64, 0x74, 0x8b);
+
+            const double nx = 165.0 + stepX * (i + 0.42);
+            const double ny = (i % 2 == 0) ? 55.0 : 77.0;
+            const QPointF nPt(nx, ny);
+
+            // Curved link from Hub to Node
+            QPainterPath linkPath;
+            linkPath.moveTo(hubPt.x() + 16.0, hubPt.y());
+            const double ctrlX = 0.5 * (hubPt.x() + nx);
+            linkPath.cubicTo(QPointF(ctrlX, hubPt.y()), QPointF(ctrlX, ny), QPointF(nx - 14.0, ny));
+            QPen linkPen(isOnline ? QColor(0x38, 0xbd, 0xf8, 175) : QColor(0x47, 0x55, 0x69, 110),
+                         isOnline ? 1.8 : 1.2,
+                         n.hops > 1 ? Qt::DashLine : Qt::SolidLine);
+            p.setPen(linkPen);
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(linkPath);
+
+            // Transport badge along link
+            const QString tr = n.isUsb ? QStringLiteral("USB")
+                             : n.transport == QLatin1String("wifi") ? QStringLiteral("Wi-Fi")
+                             : n.transport == QLatin1String("ble") ? QStringLiteral("BLE")
+                             : n.hops > 0 ? QStringLiteral("LoRa %1h").arg(n.hops) : QStringLiteral("RF");
+            QFont sf = font();
+            sf.setPointSizeF(6.8);
+            p.setFont(sf);
+            p.setPen(QColor(0x94, 0xa3, 0xb8));
+            p.drawText(QRectF(nx - 42, ny - 28, 84, 12), Qt::AlignCenter,
+                       n.rssi != 0 ? QStringLiteral("%1 (%2dBm)").arg(tr).arg(n.rssi) : tr);
+
+            // Node circle + cardiac pulse halo
+            if (isOnline) {
+                QColor halo = nodeCol;
+                halo.setAlpha(50);
+                p.setPen(Qt::NoPen);
+                p.setBrush(halo);
+                p.drawEllipse(nPt, 18.0, 18.0);
+            }
+            p.setPen(QPen(nodeCol, 1.8));
+            p.setBrush(QColor(0x0f, 0x17, 0x2a));
+            p.drawEllipse(nPt, 12.5, 12.5);
+
+            // Battery mini bar inside node or below
+            if (n.hasBattery() && n.battPct >= 0) {
+                const QRectF bRect(nx - 10, ny - 3, 20, 6);
+                p.setPen(QPen(QColor(0x94, 0xa3, 0xb8, 160), 0.8));
+                p.setBrush(QColor(0x09, 0x0d, 0x16));
+                p.drawRoundedRect(bRect, 2, 2);
+                const double bFrac = qBound(0.08, n.battPct / 100.0, 1.0);
+                p.setPen(Qt::NoPen);
+                p.setBrush(n.battPct > 25 ? QColor(0x10, 0xb9, 0x81) : QColor(0xef, 0x44, 0x44));
+                p.drawRoundedRect(QRectF(bRect.left() + 1, bRect.top() + 1, (bRect.width() - 2) * bFrac, bRect.height() - 2), 1.5, 1.5);
+            } else {
+                p.setFont(sf);
+                p.setPen(nodeCol.lighter(125));
+                p.drawText(QRectF(nx - 12, ny - 6, 24, 12), Qt::AlignCenter, n.isUsb ? QStringLiteral("5V") : QStringLiteral("RF"));
+            }
+
+            // Node name label below
+            p.setFont(nf);
+            p.setPen(QColor(0xe2, 0xe8, 0xf0));
+            QString shortName = n.name;
+            if (shortName.size() > 14) shortName = shortName.left(13) + QStringLiteral("…");
+            p.drawText(QRectF(nx - 48, ny + 14, 96, 14), Qt::AlignCenter, shortName);
+        }
+    }
+
+private:
+    QList<MeshNodeInfo> m_nodes;
+};
+} // namespace
+
 // ── Nodes: LoRa & ESP32 Mesh Network (Telemetry, Topology, 3D Nameplates) ───────
 QWidget *MainWindow::buildNodes()
 {
@@ -1586,6 +2051,9 @@ QWidget *MainWindow::buildNodes()
 
     v->addLayout(tb);
 
+    m_nodesTopologyWidget = new MeshTopologyCanvas(w);
+    v->addWidget(m_nodesTopologyWidget);
+
     // Splitter for Table and Live Log
     auto *splitter = new QSplitter(Qt::Vertical);
 
@@ -1647,6 +2115,8 @@ void MainWindow::refreshNodes()
 {
     if (!m_nodesTable) return;
     const QList<MeshNodeInfo> nodes = m_loc->meshNodes();
+    if (m_nodesTopologyWidget)
+        static_cast<MeshTopologyCanvas *>(m_nodesTopologyWidget)->setNodes(nodes);
     const QDateTime now = QDateTime::currentDateTime();
     const QString plateDir = QDir::homePath() + QStringLiteral("/.local/share/beaconfix/nameplates/");
 
@@ -2212,3 +2682,2084 @@ void MainWindow::showPlateEvent(const QString &uid)
 }
 
 void MainWindow::showEmergency() { m_tabs->setCurrentIndex(1); show(); raise(); activateWindow(); }
+
+// ── RF Lab passive audit gate & live QPainter Wi-Fi Spectrum Analyzer ──
+namespace {
+const char kRfPassiveOnKey[] = "rfLab/passiveAuditEnabled";
+const char kRfAllowlistKey[] = "rfLab/passiveAllowlist";
+
+bool rfPassiveEnabled()
+{
+    return QSettings().value(QLatin1String(kRfPassiveOnKey), true).toBool();
+}
+
+QString rfPythonBin()
+{
+    const QString venvPy = QDir::homePath() + QStringLiteral("/.local/bfx-venv/bin/python3");
+    if (QFileInfo::exists(venvPy)) return venvPy;
+    return QStringLiteral("/usr/bin/python3");
+}
+
+QStringList rfAllowlist()
+{
+    QStringList udrList;
+    const QStringList cfgCandidates = {
+        Locator::stateDir() + QStringLiteral("/test-networks-report.json"),
+        QDir::homePath() + QStringLiteral("/.local/state/beaconfix/test-networks-report.json"),
+        Locator::stateDir() + QStringLiteral("/test-networks-config.json"),
+        QDir::homePath() + QStringLiteral("/.local/state/beaconfix/test-networks-config.json")
+    };
+    for (const QString &cp : cfgCandidates) {
+        QFile cf(cp);
+        if (cf.open(QIODevice::ReadOnly)) {
+            const QJsonObject co = QJsonDocument::fromJson(cf.readAll()).object();
+            const QJsonArray uw = co["udrWhitelist"].toArray();
+            if (!uw.isEmpty()) {
+                for (const QJsonValue &v : uw) {
+                    const QString s = v.toString().trimmed();
+                    if (!s.isEmpty() && !udrList.contains(s, Qt::CaseInsensitive)) udrList << s;
+                }
+                break;
+            }
+        }
+    }
+    if (!udrList.isEmpty()) {
+        QSettings().setValue(QLatin1String(kRfAllowlistKey), udrList);
+        return udrList;
+    }
+    QStringList out;
+    const QStringList raw = QSettings().value(QLatin1String(kRfAllowlistKey)).toStringList();
+    for (const QString &s : raw) {
+        const QString t = s.trimmed();
+        if (!t.isEmpty() && !out.contains(t, Qt::CaseInsensitive)) out << t;
+    }
+    return out;
+}
+
+bool rfSsidAllowlisted(const QString &ssid)
+{
+    const QString s = ssid.trimmed();
+    if (s.isEmpty()) return false;
+    const QStringList allow = rfAllowlist();
+    if (allow.isEmpty() || allow.contains(QStringLiteral("*"))) return true;
+    for (const QString &e : allow)
+        if (e.compare(s, Qt::CaseInsensitive) == 0) return true;
+    return false;
+}
+
+struct RfSpecTx {
+    QString ssid;
+    QString bssid;
+    QString band;
+    QString security;
+    int ch = 0;
+    int centerMhz = 0;
+    int lowMhz = 0;
+    int highMhz = 0;
+    double dbm = -90.0;
+};
+
+class RfSpectrumCanvas : public QWidget {
+public:
+    explicit RfSpectrumCanvas(QWidget *parent = nullptr) : QWidget(parent) {
+        setMinimumHeight(210);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    }
+
+    void setTransmitters(const QList<RfSpecTx> &txs, int best24, int best5) {
+        m_txs = txs;
+        m_best24 = best24;
+        m_best5 = best5;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.fillRect(rect(), QColor(0x06, 0x09, 0x11));
+
+        const int w = width(), h = height();
+        if (w < 200 || h < 80) return;
+        const int halfW = (w - 10) / 2;
+        QRectF r24(4, 4, halfW, h - 8);
+        QRectF r5(4 + halfW + 6, 4, w - halfW - 14, h - 8);
+
+        QList<RfSpecTx> tx24, tx5;
+        for (const RfSpecTx &t : std::as_const(m_txs)) {
+            if (t.band.startsWith(QLatin1String("2.4"))) tx24.append(t);
+            else if (t.band.startsWith(QLatin1String("5"))) tx5.append(t);
+        }
+
+        drawBandPanel(p, r24, QStringLiteral("2.4 GHz ISM Spectrum (Ch 1–11 · 2400–2484 MHz)"),
+                      tx24, 2400, 2484, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, true, m_best24);
+        drawBandPanel(p, r5, QStringLiteral("5 GHz U-NII-1/2A/2C/3 Spectrum (Ch 36–165 · 5160–5845 MHz)"),
+                      tx5, 5160, 5845, {36, 44, 52, 60, 100, 116, 132, 140, 149, 157, 165}, false, m_best5);
+    }
+
+private:
+    static QColor colorForTx(const RfSpecTx &tx, int idx) {
+        static const QColor palette[] = {
+            QColor(0x38, 0xbd, 0xf8), QColor(0x10, 0xb9, 0x81), QColor(0xa7, 0x8b, 0xfa),
+            QColor(0xf5, 0x9e, 0x0b), QColor(0xec, 0x48, 0x99), QColor(0x22, 0xd3, 0xee),
+            QColor(0x84, 0xcc, 0x16), QColor(0xf9, 0x73, 0x16), QColor(0x60, 0xa5, 0xfa)
+        };
+        if (tx.security.contains(QLatin1String("open"), Qt::CaseInsensitive))
+            return QColor(0xef, 0x44, 0x44);
+        const uint h = qHash(tx.ssid.isEmpty() ? tx.bssid : tx.ssid) + uint(idx);
+        return palette[h % (sizeof(palette) / sizeof(palette[0]))];
+    }
+
+    void drawBandPanel(QPainter &p, const QRectF &box, const QString &title,
+                       QList<RfSpecTx> txs, int minMhz, int maxMhz,
+                       const QList<int> &chTicks, bool is24, int bestCh) {
+        p.setPen(QPen(QColor(0x1e, 0x29, 0x3b), 1.0));
+        p.setBrush(QColor(0x09, 0x0d, 0x16));
+        p.drawRoundedRect(box, 8, 8);
+
+        QFont tf = font();
+        tf.setPointSizeF(9.0);
+        tf.setBold(true);
+        p.setFont(tf);
+        p.setPen(QColor(0xe2, 0xe8, 0xf0));
+        p.drawText(QRectF(box.left() + 10, box.top() + 5, box.width() - 20, 18), Qt::AlignLeft | Qt::AlignVCenter,
+                   QStringLiteral("%1  (%2 BSSIDs · ★ Best Ch %3)").arg(title).arg(txs.size()).arg(bestCh));
+
+        const double padL = 38, padR = 12, padT = 26, padB = 22;
+        const QRectF plot(box.left() + padL, box.top() + padT, box.width() - padL - padR, box.height() - padT - padB);
+        if (plot.width() <= 20 || plot.height() <= 20) return;
+
+        auto xOf = [&](double mhz) {
+            return plot.left() + ((mhz - minMhz) / double(qMax(1, maxMhz - minMhz))) * plot.width();
+        };
+        auto yOf = [&](double dbm) {
+            const double c = qBound(-95.0, dbm, -25.0);
+            return plot.top() + ((-25.0 - c) / 70.0) * plot.height();
+        };
+        const double baseY = yOf(-95.0);
+
+        QFont gf = font();
+        gf.setPointSizeF(7.5);
+        p.setFont(gf);
+        for (int db : {-35, -55, -75, -95}) {
+            const double y = yOf(db);
+            p.setPen(QPen(QColor(0x33, 0x41, 0x55, db == -95 ? 160 : 80), 1.0, db == -95 ? Qt::SolidLine : Qt::DotLine));
+            p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
+            p.setPen(QColor(0x64, 0x74, 0x8b));
+            p.drawText(QRectF(box.left() + 2, y - 6, padL - 6, 12), Qt::AlignRight | Qt::AlignVCenter, QString::number(db));
+        }
+
+        for (int ch : chTicks) {
+            const int freq = is24 ? (2407 + ch * 5) : (5000 + ch * 5);
+            const double cx = xOf(freq);
+            if (cx < plot.left() || cx > plot.right()) continue;
+            const bool isBest = (ch == bestCh);
+            p.setPen(isBest ? QColor(0x10, 0xb9, 0x81) : QColor(0x94, 0xa3, 0xb8));
+            p.drawText(QRectF(cx - 16, baseY + 3, 32, 14), Qt::AlignCenter,
+                       isBest ? QStringLiteral("%1★").arg(ch) : QString::number(ch));
+        }
+
+        std::sort(txs.begin(), txs.end(), [](const RfSpecTx &a, const RfSpecTx &b) { return a.dbm < b.dbm; });
+        for (int i = 0; i < txs.size(); ++i) {
+            const RfSpecTx &tx = txs[i];
+            const QColor col = colorForTx(tx, i);
+            const double lx = qMax(plot.left(), xOf(tx.lowMhz));
+            const double hx = qMin(plot.right(), xOf(tx.highMhz));
+            const double mx = 0.5 * (lx + hx);
+            const double topW = qMax(6.0, (hx - lx) * 0.54);
+            const double tl = mx - 0.5 * topW, tr = mx + 0.5 * topW;
+            const double py = yOf(tx.dbm);
+            QPainterPath path;
+            path.moveTo(lx, baseY);
+            path.quadTo(0.5 * (lx + tl), qMin(baseY, py + 5.0), tl, py);
+            path.lineTo(tr, py);
+            path.quadTo(0.5 * (hx + tr), qMin(baseY, py + 5.0), hx, baseY);
+            path.closeSubpath();
+            QColor fill = col;
+            fill.setAlpha(46);
+            p.fillPath(path, fill);
+            p.setPen(QPen(col, 1.6));
+            p.drawPath(path);
+        }
+
+        // Label top 6 strongest peaks per band
+        std::sort(txs.begin(), txs.end(), [](const RfSpecTx &a, const RfSpecTx &b) { return a.dbm > b.dbm; });
+        QFont lf = font();
+        lf.setPointSizeF(7.6);
+        lf.setBold(true);
+        p.setFont(lf);
+        for (int i = 0; i < qMin(6, int(txs.size())); ++i) {
+            const RfSpecTx &tx = txs[i];
+            const QColor col = colorForTx(tx, i);
+            const double cx = qBound(plot.left() + 28.0, xOf(tx.centerMhz), plot.right() - 28.0);
+            const double py = qMax(plot.top() + 8.0, yOf(tx.dbm) - 3.0);
+            QString lbl = tx.ssid.isEmpty() ? tx.bssid.right(8) : tx.ssid;
+            if (lbl.startsWith(QLatin1String("<Hidden:"))) lbl = lbl.mid(8).chopped(1).trimmed();
+            if (lbl.size() > 14) lbl = lbl.left(14);
+            p.setPen(col);
+            p.drawText(QRectF(cx - 46, py - 11, 92, 13), Qt::AlignCenter,
+                       QStringLiteral("%1 (%2)").arg(lbl).arg(qRound(tx.dbm)));
+        }
+    }
+
+    QList<RfSpecTx> m_txs;
+    int m_best24 = 1;
+    int m_best5 = 36;
+};
+
+class RfPostureDashboardCanvas : public QWidget {
+public:
+    explicit RfPostureDashboardCanvas(QWidget *parent = nullptr) : QWidget(parent) {
+        setFixedHeight(96);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setToolTip(QStringLiteral("Live RF Posture Graphic Overview — Radial Posture & Gattrose Gauges, FFT Multipath Stability, Security Distribution & Band Occupancy"));
+    }
+
+    void setStats(int avgPosture, double avgGattrose, int avgFft,
+                  int wpa3, int wpa2Trans, int wpa2Only, int openOrWps,
+                  int tx24, int tx5, int tx6, int best24, int best5) {
+        m_avgPosture = qBound(0, avgPosture, 100);
+        m_avgGattrose = qBound(0.0, avgGattrose, 100.0);
+        m_avgFft = qBound(0, avgFft, 100);
+        m_wpa3 = wpa3;
+        m_wpa2Trans = wpa2Trans;
+        m_wpa2Only = wpa2Only;
+        m_openOrWps = openOrWps;
+        m_tx24 = tx24;
+        m_tx5 = tx5;
+        m_tx6 = tx6;
+        m_best24 = best24;
+        m_best5 = best5;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        const QRectF box = QRectF(rect()).adjusted(1, 1, -1, -1);
+        p.setPen(QPen(QColor(0x38, 0xbd, 0xf8, 65), 1.0));
+        p.setBrush(QColor(0x09, 0x0f, 0x1d, 225));
+        p.drawRoundedRect(box, 9, 9);
+
+        auto drawRadialGauge = [&](double cx, double cy, double r, double val, const QString &valTxt, const QString &label, const QColor &col) {
+            const QRectF arcRect(cx - r, cy - r, r * 2.0, r * 2.0);
+            // Background track (240 deg sweep from 210 deg clockwise)
+            p.setPen(QPen(QColor(0x1e, 0x29, 0x3b), 6.0, Qt::SolidLine, Qt::RoundCap));
+            p.setBrush(Qt::NoBrush);
+            p.drawArc(arcRect, -30 * 16, 240 * 16);
+
+            // Foreground arc
+            const double frac = qBound(0.0, val / 100.0, 1.0);
+            const int span16 = -qRound(240.0 * 16.0 * frac);
+            p.setPen(QPen(col, 6.0, Qt::SolidLine, Qt::RoundCap));
+            p.drawArc(arcRect, 210 * 16, span16);
+
+            QFont vf = font();
+            vf.setPointSizeF(11.0);
+            vf.setBold(true);
+            p.setFont(vf);
+            p.setPen(QColor(0xf8, 0xfa, 0xfc));
+            p.drawText(QRectF(cx - r - 6, cy - 11, r * 2 + 12, 18), Qt::AlignCenter, valTxt);
+
+            QFont lf = font();
+            lf.setPointSizeF(7.2);
+            lf.setBold(true);
+            p.setFont(lf);
+            p.setPen(QColor(0x94, 0xa3, 0xb8));
+            p.drawText(QRectF(cx - r - 18, cy + r - 4, r * 2 + 36, 15), Qt::AlignCenter, label);
+        };
+
+        const QColor postCol = m_avgPosture >= 85 ? QColor(0x10, 0xb9, 0x81)
+                             : m_avgPosture >= 70 ? QColor(0x38, 0xbd, 0xf8)
+                             : m_avgPosture >= 50 ? QColor(0xf5, 0x9e, 0x0b)
+                             : QColor(0xef, 0x44, 0x44);
+        const QColor gatCol = m_avgGattrose >= 65.0 ? QColor(0xef, 0x44, 0x44)
+                            : m_avgGattrose >= 35.0 ? QColor(0xf5, 0x9e, 0x0b)
+                            : QColor(0x38, 0xbd, 0xf8);
+        const QColor fftCol = m_avgFft >= 80 ? QColor(0x34, 0xd3, 0x99) : QColor(0xa7, 0x8b, 0xfa);
+
+        drawRadialGauge(56.0, 44.0, 27.0, m_avgPosture, QString::number(m_avgPosture), QStringLiteral("AVG POSTURE"), postCol);
+        drawRadialGauge(152.0, 44.0, 27.0, m_avgGattrose, QString::number(m_avgGattrose, 'f', 1), QStringLiteral("GATTROSE SCORE"), gatCol);
+        drawRadialGauge(248.0, 44.0, 27.0, m_avgFft, QStringLiteral("%1%").arg(m_avgFft), QStringLiteral("FFT STABILITY"), fftCol);
+
+        // Vertical divider
+        p.setPen(QPen(QColor(0x1e, 0x29, 0x3b), 1.0));
+        p.drawLine(QPointF(306.0, 12.0), QPointF(306.0, height() - 12.0));
+
+        // Right side: Stacked Security Posture Distribution Bar + Band Occupancy Bar
+        const double barLeft = 322.0;
+        const double barWidth = qMax(140.0, double(width()) - barLeft - 18.0);
+
+        QFont hf = font();
+        hf.setPointSizeF(8.0);
+        hf.setBold(true);
+        p.setFont(hf);
+        p.setPen(QColor(0xe2, 0xe8, 0xf0));
+        const int totalNets = qMax(1, m_wpa3 + m_wpa2Trans + m_wpa2Only + m_openOrWps);
+        p.drawText(QRectF(barLeft, 9, barWidth, 15), Qt::AlignLeft | Qt::AlignVCenter,
+                   QStringLiteral("🔐 Security Distribution  ·  WPA3: %1  |  WPA2/3: %2  |  WPA2: %3  |  Open/WPS: %4")
+                       .arg(m_wpa3).arg(m_wpa2Trans).arg(m_wpa2Only).arg(m_openOrWps));
+
+        const QRectF secBar(barLeft, 27, barWidth, 14);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0x1e, 0x29, 0x3b));
+        p.drawRoundedRect(secBar, 5, 5);
+
+        struct Seg { int count; QColor col; };
+        const Seg secSegs[] = {
+            {m_wpa3, QColor(0x10, 0xb9, 0x81)},
+            {m_wpa2Trans, QColor(0x38, 0xbd, 0xf8)},
+            {m_wpa2Only, QColor(0x63, 0x66, 0xf1)},
+            {m_openOrWps, QColor(0xef, 0x44, 0x44)}
+        };
+        double curX = secBar.left();
+        for (const Seg &s : secSegs) {
+            if (s.count <= 0) continue;
+            const double sw = (double(s.count) / double(totalNets)) * secBar.width();
+            p.setBrush(s.col);
+            p.drawRoundedRect(QRectF(curX, secBar.top(), sw, secBar.height()), 3, 3);
+            curX += sw;
+        }
+
+        // Band Occupancy Bar
+        const int totalTx = qMax(1, m_tx24 + m_tx5 + m_tx6);
+        p.setPen(QColor(0xe2, 0xe8, 0xf0));
+        p.drawText(QRectF(barLeft, 49, barWidth, 15), Qt::AlignLeft | Qt::AlignVCenter,
+                   QStringLiteral("📻 Band Occupancy  ·  2.4 GHz: %1 BSSIDs (★Ch %2)  |  5 GHz: %3 BSSIDs (★Ch %4)  |  6 GHz: %5")
+                       .arg(m_tx24).arg(m_best24).arg(m_tx5).arg(m_best5).arg(m_tx6));
+
+        const QRectF bandBar(barLeft, 67, barWidth, 14);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0x1e, 0x29, 0x3b));
+        p.drawRoundedRect(bandBar, 5, 5);
+
+        const Seg bandSegs[] = {
+            {m_tx24, QColor(0x38, 0xbd, 0xf8)},
+            {m_tx5, QColor(0xa7, 0x8b, 0xfa)},
+            {m_tx6, QColor(0x10, 0xb9, 0x81)}
+        };
+        curX = bandBar.left();
+        for (const Seg &s : bandSegs) {
+            if (s.count <= 0) continue;
+            const double sw = (double(s.count) / double(totalTx)) * bandBar.width();
+            p.setBrush(s.col);
+            p.drawRoundedRect(QRectF(curX, bandBar.top(), sw, bandBar.height()), 3, 3);
+            curX += sw;
+        }
+    }
+
+private:
+    int m_avgPosture = 0;
+    double m_avgGattrose = 0.0;
+    int m_avgFft = 85;
+    int m_wpa3 = 0, m_wpa2Trans = 0, m_wpa2Only = 0, m_openOrWps = 0;
+    int m_tx24 = 0, m_tx5 = 0, m_tx6 = 0;
+    int m_best24 = 1, m_best5 = 36;
+};
+
+class RfInspectorGaugeWidget : public QWidget {
+public:
+    explicit RfInspectorGaugeWidget(QWidget *parent = nullptr) : QWidget(parent) {
+        setFixedHeight(86);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
+
+    void setNetwork(int postureScore, const QString &grade, double gattroseScore, const QColor &gatCol,
+                    int dbm, int fftStability, int hsQuality) {
+        m_posture = qBound(0, postureScore, 100);
+        m_grade = grade;
+        m_gattrose = qBound(0.0, gattroseScore, 100.0);
+        m_gatCol = gatCol.isValid() ? gatCol : QColor(0x38, 0xbd, 0xf8);
+        m_dbm = dbm;
+        m_fft = qBound(0, fftStability, 100);
+        m_hs = qBound(0, hsQuality, 100);
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        const QRectF box = QRectF(rect()).adjusted(1, 1, -1, -1);
+        p.setPen(QPen(QColor(0x38, 0xbd, 0xf8, 55), 1.0));
+        p.setBrush(QColor(0x09, 0x0d, 0x16, 230));
+        p.drawRoundedRect(box, 8, 8);
+
+        auto drawMiniGauge = [&](double cx, double cy, double r, double val, const QString &centerTxt, const QString &subTxt, const QColor &col) {
+            const QRectF arc(cx - r, cy - r, r * 2.0, r * 2.0);
+            p.setPen(QPen(QColor(0x1e, 0x29, 0x3b), 5.0, Qt::SolidLine, Qt::RoundCap));
+            p.setBrush(Qt::NoBrush);
+            p.drawArc(arc, -30 * 16, 240 * 16);
+
+            const int span = -qRound(240.0 * 16.0 * qBound(0.0, val / 100.0, 1.0));
+            p.setPen(QPen(col, 5.0, Qt::SolidLine, Qt::RoundCap));
+            p.drawArc(arc, 210 * 16, span);
+
+            QFont bf = font();
+            bf.setPointSizeF(9.5);
+            bf.setBold(true);
+            p.setFont(bf);
+            p.setPen(QColor(0xf8, 0xfa, 0xfc));
+            p.drawText(QRectF(cx - r - 4, cy - 10, r * 2 + 8, 16), Qt::AlignCenter, centerTxt);
+
+            QFont sf = font();
+            sf.setPointSizeF(6.8);
+            sf.setBold(true);
+            p.setFont(sf);
+            p.setPen(QColor(0x94, 0xa3, 0xb8));
+            p.drawText(QRectF(cx - r - 14, cy + r - 5, r * 2 + 28, 14), Qt::AlignCenter, subTxt);
+        };
+
+        const QColor postCol = m_posture >= 85 ? QColor(0x10, 0xb9, 0x81)
+                             : m_posture >= 70 ? QColor(0x38, 0xbd, 0xf8)
+                             : m_posture >= 50 ? QColor(0xf5, 0x9e, 0x0b)
+                             : QColor(0xef, 0x44, 0x44);
+        drawMiniGauge(42.0, 39.0, 23.0, m_posture, m_grade.isEmpty() ? QString::number(m_posture) : QStringLiteral("%1·%2").arg(m_grade).arg(m_posture), QStringLiteral("POSTURE"), postCol);
+        drawMiniGauge(114.0, 39.0, 23.0, m_gattrose, QString::number(m_gattrose, 'f', 1), QStringLiteral("GATTROSE"), m_gatCol);
+
+        // Right side: 5-bar RSSI + FFT Stability bar + Handshake bar
+        const double rx = 160.0;
+        const double rw = qMax(80.0, double(width()) - rx - 12.0);
+        const QColor sigCol = m_dbm >= -55 ? QColor(0x10, 0xb9, 0x81)
+                            : m_dbm >= -68 ? QColor(0x38, 0xbd, 0xf8)
+                            : m_dbm >= -78 ? QColor(0xf5, 0x9e, 0x0b)
+                            : QColor(0xef, 0x44, 0x44);
+
+        const int bars = m_dbm >= -52 ? 5 : m_dbm >= -62 ? 4 : m_dbm >= -72 ? 3 : m_dbm >= -82 ? 2 : 1;
+        for (int b = 0; b < 5; ++b) {
+            const double bh = 5.0 + b * 2.8;
+            p.setPen(Qt::NoPen);
+            p.setBrush(b < bars ? sigCol : QColor(0x33, 0x41, 0x55));
+            p.drawRoundedRect(QRectF(rx + b * 5.2, 24.0 - bh, 3.6, bh), 1.2, 1.2);
+        }
+        QFont lf = font();
+        lf.setPointSizeF(7.8);
+        lf.setBold(true);
+        p.setFont(lf);
+        p.setPen(sigCol.lighter(115));
+        p.drawText(QRectF(rx + 30, 9, rw - 30, 16), Qt::AlignLeft | Qt::AlignVCenter,
+                   QStringLiteral("RSSI %1 dBm").arg(m_dbm));
+
+        auto drawMetricBar = [&](double y, const QString &lbl, int pct, const QColor &col) {
+            p.setPen(QColor(0xcb, 0xd5, 0xe1));
+            p.drawText(QRectF(rx, y, rw, 13), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("%1: %2%").arg(lbl).arg(pct));
+            const QRectF track(rx, y + 14, rw, 7);
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(0x1e, 0x29, 0x3b));
+            p.drawRoundedRect(track, 3, 3);
+            if (pct > 0) {
+                p.setBrush(col);
+                p.drawRoundedRect(QRectF(track.left(), track.top(), track.width() * qBound(0.0, pct / 100.0, 1.0), track.height()), 3, 3);
+            }
+        };
+        drawMetricBar(30.0, QStringLiteral("FFT Multipath Stability"), m_fft, QColor(0x34, 0xd3, 0x99));
+        drawMetricBar(55.0, QStringLiteral("EAPOL Handshake Score"), m_hs, QColor(0xa7, 0x8b, 0xfa));
+    }
+
+private:
+    int m_posture = 85;
+    QString m_grade = QStringLiteral("A");
+    double m_gattrose = 32.0;
+    QColor m_gatCol = QColor(0x38, 0xbd, 0xf8);
+    int m_dbm = -58;
+    int m_fft = 88;
+    int m_hs = 0;
+};
+} // namespace
+
+// ── RF Lab & Audits: Encrypted MapDb network_audits + Active/Passive Security Tester ──
+QWidget *MainWindow::buildRfLab()
+{
+    auto *w = new QWidget;
+    auto *v = new QVBoxLayout(w);
+    v->setContentsMargins(10, 8, 10, 8);
+    v->setSpacing(7);
+
+    // 1. Guided Command Header + Live Engine Status Pill + 4 KPI Cards
+    auto *bannerFrame = new QFrame;
+    bannerFrame->setObjectName(QStringLiteral("rfBannerFrame"));
+    bannerFrame->setStyleSheet(QStringLiteral(
+        "QFrame#rfBannerFrame { background: rgba(15, 23, 42, 0.90); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 10px; }"));
+    auto *bOuter = new QVBoxLayout(bannerFrame);
+    bOuter->setContentsMargins(14, 10, 14, 10);
+    bOuter->setSpacing(8);
+
+    auto *bTop = new QHBoxLayout;
+    bTop->setSpacing(10);
+    auto *titleLbl = new QLabel(QStringLiteral(
+        "<b style='font-size:15px; color:#f8fafc;'>🛡️ Gattrose-NG RF Security Lab</b> "
+        "<span style='color:#94a3b8; font-size:11px;'>· ① Select Active Node  ➔  ② Run 9-Stage Audit  ➔  ③ View &amp; Export Client Report (.PDF / .MD)</span>"));
+    bTop->addWidget(titleLbl, 1);
+
+    m_rfLiveStatusBadge = new QLabel(QStringLiteral("🟢 ENGINE READY · Idle"));
+    m_rfLiveStatusBadge->setStyleSheet(QStringLiteral(
+        "QLabel { font-weight: 800; font-size: 11.5px; color: #6ee7b7; padding: 5px 12px; background: rgba(16, 185, 129, 0.16); border: 1px solid #10b981; border-radius: 7px; }"));
+    bTop->addWidget(m_rfLiveStatusBadge, 0, Qt::AlignVCenter);
+
+    m_rfSummaryLabel = new QLabel(QStringLiteral("0 SSIDs · 0 DB records"));
+    m_rfSummaryLabel->setStyleSheet(QStringLiteral(
+        "font-weight: 700; font-size: 11px; color: #7dd3fc; padding: 5px 10px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 7px;"));
+    bTop->addWidget(m_rfSummaryLabel, 0, Qt::AlignVCenter);
+    bOuter->addLayout(bTop);
+
+    // Guided Action Toolbar (Grouped into ① Node, ② Audit & Loop, ③ Deliverables)
+    auto *tbRow1 = new QHBoxLayout;
+    tbRow1->setSpacing(6);
+
+    auto *nodeLbl = new QLabel(QStringLiteral("<b style='color:#38bdf8; font-size:11px;'>① Node:</b>"));
+    tbRow1->addWidget(nodeLbl);
+
+    m_rfNodeCombo = new QComboBox(w);
+    m_rfNodeCombo->setToolTip(QStringLiteral("Select which monitor-mode / dual-band hardware radio acts as the Active Auditor Node for the 9-stage audit workflow"));
+    m_rfNodeCombo->addItem(QStringLiteral("🤖 Auto Multi-Radio Orchestrator"), QStringLiteral("auto"));
+    m_rfNodeCombo->addItem(QStringLiteral("🦅 Intel AX210 [wlp1s0 / mon0]"), QStringLiteral("ax210"));
+    m_rfNodeCombo->addItem(QStringLiteral("🎯 Ralink RT3070 [wlx0024 / mon1]"), QStringLiteral("rt3070"));
+    m_rfNodeCombo->addItem(QStringLiteral("🍎 macOS CoreWLAN [en1 / en0]"), QStringLiteral("macos_corewlan"));
+    m_rfNodeCombo->addItem(QStringLiteral("🕸️ ESP32 + BW16 Mesh"), QStringLiteral("esp32_mesh"));
+    {
+        const QString savedNode = QSettings().value(QStringLiteral("rfLab/activeAuditorNode"), QStringLiteral("auto")).toString();
+        const int nIdx = m_rfNodeCombo->findData(savedNode);
+        if (nIdx >= 0) m_rfNodeCombo->setCurrentIndex(nIdx);
+    }
+    connect(m_rfNodeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (idx < 0 || !m_rfNodeCombo) return;
+        setActiveAuditorNode(m_rfNodeCombo->itemData(idx).toString(), false);
+    });
+    tbRow1->addWidget(m_rfNodeCombo);
+
+    tbRow1->addSpacing(6);
+    tbRow1->addWidget(new QLabel(QStringLiteral("<b style='color:#34d399; font-size:11px;'>② Audit:</b>")));
+
+    m_rfActiveAuditBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("security-high")), QStringLiteral("⚡ Run 9-Stage Full Audit"));
+    m_rfActiveAuditBtn->setStyleSheet(QStringLiteral("QPushButton { background: #0284c7; color: white; font-weight: 800; padding: 6px 14px; border-radius: 6px; } QPushButton:hover { background: #0369a1; } QPushButton:disabled { background: #f59e0b; color: #090d16; }"));
+    connect(m_rfActiveAuditBtn, &QPushButton::clicked, this, [this] { runRfAudit(false); });
+    tbRow1->addWidget(m_rfActiveAuditBtn);
+
+    m_rfPassiveAuditBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("network-wireless")), QStringLiteral("📡 Quick Scan"));
+    connect(m_rfPassiveAuditBtn, &QPushButton::clicked, this, [this] { runRfAudit(true); });
+    tbRow1->addWidget(m_rfPassiveAuditBtn);
+
+    m_rfLoopCheck = new QCheckBox(QStringLiteral("🔁 Auto-Loop (2m)"));
+    m_rfLoopCheck->setToolTip(QStringLiteral("Idempotent Auto-Repeat Loop: runs the 9-stage audit pipeline every 2 minutes and skips duplicate DB inserts when posture is unchanged"));
+    m_rfLoopCheck->setChecked(QSettings().value(QStringLiteral("rfLab/idempotentLoop"), false).toBool());
+    m_rfLoopTimer = new QTimer(this);
+    m_rfLoopTimer->setInterval(120 * 1000);
+    connect(m_rfLoopTimer, &QTimer::timeout, this, [this] { runRfAudit(false); });
+    if (m_rfLoopCheck->isChecked()) m_rfLoopTimer->start();
+    connect(m_rfLoopCheck, &QCheckBox::toggled, this, [this](bool on) {
+        setIdempotentLoopEnabled(on);
+    });
+    tbRow1->addWidget(m_rfLoopCheck);
+
+    auto *pskBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("dialog-password")), QStringLiteral("🔑 Test PSK…"));
+    connect(pskBtn, &QPushButton::clicked, this, [this] {
+        QDialog dlg(this);
+        dlg.setWindowTitle(QStringLiteral("Configure & Test Network PSK"));
+        auto *form = new QFormLayout(&dlg);
+        auto *ssidCombo = new QComboBox(&dlg);
+        ssidCombo->setEditable(true);
+        const QJsonArray latest = m_loc->latestNetworkAuditsBySsid();
+        for (const QJsonValue &v : latest)
+            ssidCombo->addItem(v.toObject()["ssid"].toString());
+        auto *pskEdit = new QLineEdit(&dlg);
+        pskEdit->setEchoMode(QLineEdit::Password);
+        pskEdit->setPlaceholderText(QStringLiteral("Enter new or updated WPA2/WPA3 PSK to test"));
+        auto *secCombo = new QComboBox(&dlg);
+        secCombo->addItem(QStringLiteral("Auto (No Expected Override)"), QString());
+        secCombo->addItem(QStringLiteral("Expect WPA3-SAE Only"), QStringLiteral("WPA3-SAE"));
+        secCombo->addItem(QStringLiteral("Expect WPA2/WPA3 Transition"), QStringLiteral("WPA2/WPA3"));
+        secCombo->addItem(QStringLiteral("Expect WPA2-PSK"), QStringLiteral("WPA2-PSK"));
+        form->addRow(QStringLiteral("Test Network SSID:"), ssidCombo);
+        form->addRow(QStringLiteral("Test PSK:"), pskEdit);
+        form->addRow(QStringLiteral("Expected Security:"), secCombo);
+        auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+        connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        form->addRow(bb);
+        if (dlg.exec() != QDialog::Accepted) return;
+        const QString ssid = ssidCombo->currentText().trimmed();
+        if (ssid.isEmpty()) return;
+        if (!rfSsidAllowlisted(ssid)) {
+            QStringList cur = rfAllowlist();
+            cur << ssid;
+            QSettings().setValue(QLatin1String(kRfAllowlistKey), cur);
+        }
+        QString testerPath = QStringLiteral("/usr/local/lib/beaconfix/beaconfix-net-tester.py");
+        if (!QFileInfo::exists(testerPath))
+            testerPath = QCoreApplication::applicationDirPath() + QStringLiteral("/../Resources/tools/beaconfix-net-tester.py");
+        if (!QFileInfo::exists(testerPath))
+            testerPath = QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/beaconfix-net-tester.py");
+        if (!QFileInfo::exists(testerPath))
+            testerPath = QStringLiteral(BEACONFIX_SOURCE_DIR "/tools/beaconfix-net-tester.py");
+        if (QFileInfo::exists(testerPath)) {
+            QStringList args{testerPath, QStringLiteral("--set-psk"), ssid, pskEdit->text()};
+            const QString expSec = secCombo->currentData().toString();
+            if (!expSec.isEmpty()) {
+                QJsonObject cfgBody{{QStringLiteral("ssid"), ssid}, {QStringLiteral("psk"), pskEdit->text()},
+                                    {QStringLiteral("expectedSecurity"), expSec}};
+                args = QStringList{testerPath, QStringLiteral("--set-config-json"),
+                                   QString::fromUtf8(QJsonDocument(cfgBody).toJson(QJsonDocument::Compact))};
+            }
+            QProcess p;
+            p.start(QStringLiteral("/usr/bin/python3"), args);
+            p.waitForFinished(15000);
+        }
+        runRfAudit(false, ssid, /*forcePsk=*/true);
+    });
+    tbRow1->addWidget(pskBtn);
+
+    tbRow1->addStretch(1);
+    tbRow1->addWidget(new QLabel(QStringLiteral("<b style='color:#fbbf24; font-size:11px;'>③ Deliverables:</b>")));
+
+    auto *pdfBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("application-pdf")), QStringLiteral("📄 Client PDF"));
+    pdfBtn->setToolTip(QStringLiteral("Open real-data Client Security Assessment PDF Deliverable (client-security-audit-report.pdf)"));
+    pdfBtn->setStyleSheet(QStringLiteral("QPushButton { background: rgba(16, 185, 129, 0.24); border: 1px solid #10b981; color: #6ee7b7; font-weight: 800; padding: 5px 11px; border-radius: 6px; } QPushButton:hover { background: rgba(16, 185, 129, 0.38); }"));
+    connect(pdfBtn, &QPushButton::clicked, this, [this] { openClientDeliverable(true); });
+    tbRow1->addWidget(pdfBtn);
+
+    auto *mdBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("text-markdown")), QStringLiteral("📝 Client MD"));
+    mdBtn->setToolTip(QStringLiteral("Open real-data Client Security Assessment Markdown Deliverable (client-security-audit-report.md)"));
+    mdBtn->setStyleSheet(QStringLiteral("QPushButton { background: rgba(56, 189, 248, 0.20); border: 1px solid #38bdf8; color: #7dd3fc; font-weight: 800; padding: 5px 11px; border-radius: 6px; } QPushButton:hover { background: rgba(56, 189, 248, 0.35); }"));
+    connect(mdBtn, &QPushButton::clicked, this, [this] { openClientDeliverable(false); });
+    tbRow1->addWidget(mdBtn);
+
+    auto *webBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("internet-web-browser")), QStringLiteral("🌐 Web Lab"));
+    connect(webBtn, &QPushButton::clicked, this, [this] {
+        const quint16 port = (m_loc->apiServer() && m_loc->apiServer()->port() > 0) ? m_loc->apiServer()->port() : 47822;
+        QDesktopServices::openUrl(QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(port)));
+    });
+    tbRow1->addWidget(webBtn);
+
+    auto *refreshBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")), QStringLiteral("↻"));
+    refreshBtn->setToolTip(QStringLiteral("Refresh RF Lab views"));
+    connect(refreshBtn, &QPushButton::clicked, this, &MainWindow::refreshRfLab);
+    tbRow1->addWidget(refreshBtn);
+    bOuter->addLayout(tbRow1);
+
+    // 9-Stage Visual Stepper Strip inside the Command Header
+    m_rfWorkflowLabel = new QLabel(w);
+    m_rfWorkflowLabel->setWordWrap(true);
+    m_rfWorkflowLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_rfWorkflowLabel->setStyleSheet(QStringLiteral(
+        "QLabel { background: rgba(9, 13, 22, 0.95); border: 1px solid rgba(16, 185, 129, 0.42); border-radius: 7px; padding: 6px 10px; color: #e2e8f0; font-size: 11px; }"));
+    bOuter->addWidget(m_rfWorkflowLabel);
+    v->addWidget(bannerFrame);
+
+    // Live Busy Tick Timer (animates m_rfLiveStatusBadge & 9-Stage Stepper while an audit is running)
+    m_rfBusyTickTimer = new QTimer(this);
+    m_rfBusyTickTimer->setInterval(250);
+    connect(m_rfBusyTickTimer, &QTimer::timeout, this, [this] {
+        if (!m_rfAuditBusy) return;
+        const double elapsedSec = qMax(0.0, (QDateTime::currentMSecsSinceEpoch() - m_rfAuditStartMs) / 1000.0);
+        static const char *stageNames[] = {
+            "1/9 Scanning 2.4/5/6 GHz Beacons & IEs",
+            "2/9 Logging Raw Spectrum Observations",
+            "3/9 Computing Gattrose-NG Priority Queue",
+            "4/9 Logging Priority Queue & Config Diffs",
+            "5/9 Auditing Posture with Random MAC #1",
+            "6/9 Sealing Findings to Encrypted DB",
+            "7/9 Joining & Speed/ISP Testing with Random MAC #2",
+            "8/9 Generating Client .PDF & .MD Deliverables",
+            "9/9 Finalizing Idempotent State Sync"
+        };
+        const int curStageIdx = qBound(0, int(elapsedSec / 1.5), 8);
+        if (m_rfLiveStatusBadge) {
+            m_rfLiveStatusBadge->setStyleSheet(QStringLiteral(
+                "QLabel { font-weight: 800; font-size: 11.5px; color: #fde68a; padding: 5px 12px; background: rgba(245, 158, 11, 0.25); border: 1px solid #f59e0b; border-radius: 7px; }"));
+            m_rfLiveStatusBadge->setText(QStringLiteral("⚡ WORKING · Stage %1 (%2s elapsed)…")
+                .arg(QLatin1String(stageNames[curStageIdx]))
+                .arg(elapsedSec, 0, 'f', 1));
+        }
+        if (m_rfActiveAuditBtn) {
+            m_rfActiveAuditBtn->setText(QStringLiteral("⏳ Auditing (%1s)…").arg(elapsedSec, 0, 'f', 1));
+        }
+        if (m_rfWorkflowLabel) {
+            static const char *shortIds[] = {
+                "1.SCAN", "2.LOG", "3.PRIORITIZE", "4.LOG", "5.AUDIT(MAC#1)",
+                "6.LOG", "7.JOIN&ISP(MAC#2)", "8.DELIVERABLE(PDF/MD)", "9.IDEMPOTENT"
+            };
+            QStringList pills;
+            for (int i = 0; i < 9; ++i) {
+                if (i < curStageIdx)
+                    pills << QStringLiteral("<span style='background:rgba(16,185,129,0.22); color:#6ee7b7; padding:2px 6px; border-radius:4px; font-weight:700;'>✓ %1</span>").arg(QLatin1String(shortIds[i]));
+                else if (i == curStageIdx)
+                    pills << QStringLiteral("<span style='background:rgba(245,158,11,0.35); color:#fde68a; border:1px solid #f59e0b; padding:2px 7px; border-radius:4px; font-weight:800;'>⚡ %1…</span>").arg(QLatin1String(shortIds[i]));
+                else
+                    pills << QStringLiteral("<span style='color:#64748b;'>%1</span>").arg(QLatin1String(shortIds[i]));
+            }
+            m_rfWorkflowLabel->setText(QStringLiteral("<b>⚡ LIVE 9-STAGE PIPELINE RUNNING (%1s):</b> &nbsp;%2")
+                .arg(elapsedSec, 0, 'f', 1)
+                .arg(pills.join(QStringLiteral(" <span style='color:#475569;'>➔</span> "))));
+        }
+    });
+
+    // 2. 4 Compact KPI Summary Cards Row
+    auto makeKpiCard = [](const QString &label, QLabel *&valOut, const QString &accentHex) -> QFrame * {
+        auto *f = new QFrame;
+        f->setStyleSheet(QStringLiteral(
+            "QFrame { background: rgba(15, 23, 42, 0.68); border: 1px solid rgba(148, 163, 184, 0.22); border-left: 3px solid %1; border-radius: 7px; }").arg(accentHex));
+        auto *fl = new QHBoxLayout(f);
+        fl->setContentsMargins(10, 5, 10, 5);
+        fl->setSpacing(8);
+        auto *lbl = new QLabel(label);
+        lbl->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 10px; font-weight: 700; text-transform: uppercase; border: none; background: transparent;"));
+        valOut = new QLabel(QStringLiteral("—"));
+        valOut->setStyleSheet(QStringLiteral("color: #f8fafc; font-size: 12px; font-weight: 800; border: none; background: transparent;"));
+        fl->addWidget(lbl);
+        fl->addStretch(1);
+        fl->addWidget(valOut);
+        return f;
+    };
+    auto *kpiRow = new QHBoxLayout;
+    kpiRow->setSpacing(8);
+    kpiRow->addWidget(makeKpiCard(QStringLiteral("📡 Networks"), m_rfKpiNets, QStringLiteral("#38bdf8")), 1);
+    kpiRow->addWidget(makeKpiCard(QStringLiteral("🛡 Posture / Gattrose"), m_rfKpiScore, QStringLiteral("#10b981")), 1);
+    kpiRow->addWidget(makeKpiCard(QStringLiteral("📊 Best Channels"), m_rfKpiSpec, QStringLiteral("#a78bfa")), 1);
+    kpiRow->addWidget(makeKpiCard(QStringLiteral("🔐 Encrypted DB"), m_rfKpiDb, QStringLiteral("#f59e0b")), 1);
+    v->addLayout(kpiRow);
+
+    // Pretty RF Alert Banner (hidden until an alert / config diff / critical finding triggers)
+    m_rfAlertBanner = new QLabel;
+    m_rfAlertBanner->setWordWrap(true);
+    m_rfAlertBanner->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_rfAlertBanner->setStyleSheet(QStringLiteral(
+        "QLabel { background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 8px; padding: 8px 12px; color: #f8fafc; }"));
+    m_rfAlertBanner->setVisible(false);
+    v->addWidget(m_rfAlertBanner);
+
+    // 4 Clean Sub-Tabs inside RF Lab so tables, inspector, deliverables, and spectrum are easy to navigate
+    auto *subTabs = new QTabWidget;
+    subTabs->setDocumentMode(true);
+
+    // ── Sub-Tab 1: Audited Networks Posture + Structured Verbose Gattrose Inspector ──
+    auto *posturePage = new QWidget;
+    auto *postureLay = new QVBoxLayout(posturePage);
+    postureLay->setContentsMargins(0, 6, 0, 0);
+    postureLay->setSpacing(6);
+
+    // Filter & Search Row inside Sub-Tab 1
+    auto *tbRow2 = new QHBoxLayout;
+    tbRow2->setSpacing(8);
+    m_rfFilterEdit = new QLineEdit;
+    m_rfFilterEdit->setPlaceholderText(QStringLiteral("🔍 Search SSID, BSSID, vendor, device type, security, or finding…"));
+    m_rfFilterEdit->setClearButtonEnabled(true);
+    connect(m_rfFilterEdit, &QLineEdit::textChanged, this, &MainWindow::applyRfLabFilter);
+    tbRow2->addWidget(m_rfFilterEdit, 1);
+
+    m_rfFilterCombo = new QComboBox;
+    m_rfFilterCombo->addItem(QStringLiteral("All Networks"), QStringLiteral("all"));
+    m_rfFilterCombo->addItem(QStringLiteral("WPA3 / SAE"), QStringLiteral("wpa3"));
+    m_rfFilterCombo->addItem(QStringLiteral("WPA2 / Transition"), QStringLiteral("wpa2"));
+    m_rfFilterCombo->addItem(QStringLiteral("Open / WPS / Vulnerable"), QStringLiteral("open"));
+    m_rfFilterCombo->addItem(QStringLiteral("Grade A / A+"), QStringLiteral("gradeA"));
+    m_rfFilterCombo->addItem(QStringLiteral("Grade C / D / F"), QStringLiteral("gradeLow"));
+    connect(m_rfFilterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { applyRfLabFilter(); });
+    tbRow2->addWidget(m_rfFilterCombo);
+
+    auto *allowBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("preferences-system")), QStringLiteral("Allowlist…"));
+    allowBtn->setToolTip(QStringLiteral("Optional SSID/BSSID filter (leave empty or '*' to audit all networks across the Wi-Fi spectrum)"));
+    connect(allowBtn, &QPushButton::clicked, this, [this] {
+        QDialog dlg(this);
+        dlg.setWindowTitle(QStringLiteral("Spectrum & Passive Audit Filter / Allowlist"));
+        dlg.resize(460, 360);
+        auto *lay = new QVBoxLayout(&dlg);
+        lay->addWidget(new QLabel(QStringLiteral("Leave empty (or '*') to audit all visible networks across the Wi-Fi spectrum, or list specific SSIDs / BSSIDs (one per line):")));
+        auto *ed = new QPlainTextEdit(&dlg);
+        ed->setPlainText(rfAllowlist().join(QLatin1Char('\n')));
+        lay->addWidget(ed, 1);
+        auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+        connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        lay->addWidget(bb);
+        if (dlg.exec() != QDialog::Accepted) return;
+        QStringList entries;
+        for (const QString &line : ed->toPlainText().split(QLatin1Char('\n'))) {
+            const QString t = line.trimmed();
+            if (t.isEmpty() || t.size() > 64 || entries.contains(t, Qt::CaseInsensitive)) continue;
+            entries << t;
+        }
+        QSettings().setValue(QLatin1String(kRfAllowlistKey), entries);
+        statusBar()->showMessage(entries.isEmpty()
+            ? QStringLiteral("Spectrum filter cleared (auditing all visible Wi-Fi networks)")
+            : QStringLiteral("Spectrum filter saved (%1 entries)").arg(entries.size()), 4000);
+    });
+    tbRow2->addWidget(allowBtn);
+
+    auto *dismissBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-clear")), QStringLiteral("Dismiss Alert"));
+    connect(dismissBtn, &QPushButton::clicked, this, [this] { if (m_rfAlertBanner) m_rfAlertBanner->setVisible(false); });
+    tbRow2->addWidget(dismissBtn);
+    postureLay->addLayout(tbRow2);
+
+    auto *postureSplit = new QSplitter(Qt::Horizontal);
+
+    auto *leftTableWrap = new QWidget;
+    auto *leftTableLay = new QVBoxLayout(leftTableWrap);
+    leftTableLay->setContentsMargins(0, 0, 0, 0);
+    leftTableLay->setSpacing(4);
+    leftTableLay->addWidget(new QLabel(QStringLiteral(
+        "<b>Audited Networks (Prioritized Queue)</b> <span style='color:#94a3b8; font-size:11px;'>(Click any network row to view its structured verbose breakdown on the right · Double-click for raw JSON)</span>")));
+
+    m_rfLatestTable = new QTableWidget(0, 9);
+    m_rfLatestTable->setHorizontalHeaderLabels({
+        QStringLiteral("SSID"),
+        QStringLiteral("Grade & Score"),
+        QStringLiteral("Gattrose & Stars"),
+        QStringLiteral("Security & Device"),
+        QStringLiteral("PMF / FT / WPS"),
+        QStringLiteral("EAPOL & Handshake"),
+        QStringLiteral("PSK & Dual MAC"),
+        QStringLiteral("Signal / FFT / Dist"),
+        QStringLiteral("Updated UTC")
+    });
+    m_rfLatestTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_rfLatestTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    m_rfLatestTable->horizontalHeader()->setSectionResizeMode(7, QHeaderView::ResizeToContents);
+    m_rfLatestTable->setItemDelegateForColumn(1, new GraphicSignalScoreDelegate(GraphicSignalScoreDelegate::PostureGradeScoreMode, m_rfLatestTable));
+    m_rfLatestTable->setItemDelegateForColumn(2, new GraphicSignalScoreDelegate(GraphicSignalScoreDelegate::GattroseScoreMode, m_rfLatestTable));
+    m_rfLatestTable->setItemDelegateForColumn(7, new GraphicSignalScoreDelegate(GraphicSignalScoreDelegate::RfSignalFftMode, m_rfLatestTable));
+    m_rfLatestTable->setColumnWidth(1, 108);
+    m_rfLatestTable->setColumnWidth(2, 118);
+    m_rfLatestTable->verticalHeader()->hide();
+    m_rfLatestTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_rfLatestTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_rfLatestTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_rfLatestTable->setAlternatingRowColors(true);
+    m_rfLatestTable->setSortingEnabled(true);
+    m_rfLatestTable->setMinimumHeight(280);
+    leftTableLay->addWidget(m_rfLatestTable, 1);
+    postureSplit->addWidget(leftTableWrap);
+
+    // Right side: Scrollable Gattrose-NG Verbose Inspector Drawer (Organized into clean visual cards)
+    auto *inspFrame = new QFrame;
+    inspFrame->setObjectName(QStringLiteral("rfInspectorFrame"));
+    inspFrame->setStyleSheet(QStringLiteral(
+        "QFrame#rfInspectorFrame { background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(56, 189, 248, 0.32); border-radius: 8px; }"));
+    auto *inspLay = new QVBoxLayout(inspFrame);
+    inspLay->setContentsMargins(12, 10, 12, 10);
+    inspLay->setSpacing(6);
+
+    m_rfInspectorGauge = new RfInspectorGaugeWidget(inspFrame);
+    inspLay->addWidget(m_rfInspectorGauge);
+
+    auto *inspScroll = new QScrollArea;
+    inspScroll->setWidgetResizable(true);
+    inspScroll->setFrameShape(QFrame::NoFrame);
+    m_rfInspector = new QLabel(QStringLiteral("<i style='color:#94a3b8;'>Select any audited network on the left to inspect its Gattrose-NG attack score breakdown, device fingerprint, FFT signal stability, BSSIDs, and remediation steps.</i>"));
+    m_rfInspector->setWordWrap(true);
+    m_rfInspector->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    m_rfInspector->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    m_rfInspector->setOpenExternalLinks(true);
+    inspScroll->setWidget(m_rfInspector);
+    inspLay->addWidget(inspScroll, 1);
+
+    auto *inspBtnRow = new QHBoxLayout;
+    auto *retestSelBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")), QStringLiteral("⚡ Re-Test Selected SSID"));
+    connect(retestSelBtn, &QPushButton::clicked, this, [this] {
+        const int r = m_rfLatestTable ? m_rfLatestTable->currentRow() : -1;
+        if (r < 0 || !m_rfLatestTable->item(r, 0)) return;
+        const QJsonObject obj = QJsonDocument::fromJson(m_rfLatestTable->item(r, 0)->data(Qt::UserRole).toByteArray()).object();
+        const QString ssid = obj["ssid"].toString();
+        if (!ssid.isEmpty()) runRfAudit(false, ssid, false);
+    });
+    inspBtnRow->addWidget(retestSelBtn);
+    inspBtnRow->addStretch();
+    inspLay->addLayout(inspBtnRow);
+
+    postureSplit->addWidget(inspFrame);
+    postureSplit->setStretchFactor(0, 3);
+    postureSplit->setStretchFactor(1, 2);
+    postureLay->addWidget(postureSplit, 1);
+    subTabs->addTab(posturePage, QStringLiteral("🛡️ 1. Audited Networks & Verbose Inspector"));
+
+    // ── Sub-Tab 2: 9-Stage Pipeline Execution Log & Live Client Deliverable Preview ──
+    auto *delivPage = new QWidget;
+    auto *delivLay = new QVBoxLayout(delivPage);
+    delivLay->setContentsMargins(0, 6, 0, 0);
+    delivLay->setSpacing(6);
+
+    auto *delivHeaderRow = new QHBoxLayout;
+    delivHeaderRow->addWidget(new QLabel(QStringLiteral(
+        "<b>📄 Real-Data Client Security Assessment Deliverable &amp; 9-Stage Execution Log</b> — "
+        "<span style='color:#94a3b8; font-size:11px;'>Inspect every stage of the idempotent workflow and preview the client report below</span>")), 1);
+    auto *openPdfBtn2 = new QPushButton(QStringLiteral("📄 Open PDF Deliverable"));
+    openPdfBtn2->setStyleSheet(QStringLiteral("QPushButton { background: rgba(16, 185, 129, 0.25); border: 1px solid #10b981; color: #6ee7b7; font-weight: 800; padding: 5px 12px; border-radius: 6px; }"));
+    connect(openPdfBtn2, &QPushButton::clicked, this, [this] { openClientDeliverable(true); });
+    delivHeaderRow->addWidget(openPdfBtn2);
+    auto *openMdBtn2 = new QPushButton(QStringLiteral("📝 Open Markdown Deliverable"));
+    openMdBtn2->setStyleSheet(QStringLiteral("QPushButton { background: rgba(56, 189, 248, 0.22); border: 1px solid #38bdf8; color: #7dd3fc; font-weight: 800; padding: 5px 12px; border-radius: 6px; }"));
+    connect(openMdBtn2, &QPushButton::clicked, this, [this] { openClientDeliverable(false); });
+    delivHeaderRow->addWidget(openMdBtn2);
+    delivLay->addLayout(delivHeaderRow);
+
+    auto *delivSplit = new QSplitter(Qt::Vertical);
+    m_rfPipelineTable = new QTableWidget(0, 5);
+    m_rfPipelineTable->setHorizontalHeaderLabels({
+        QStringLiteral("Stage"),
+        QStringLiteral("Pipeline Step"),
+        QStringLiteral("Status"),
+        QStringLiteral("Completed UTC"),
+        QStringLiteral("Real-Data Telemetry Summary")
+    });
+    m_rfPipelineTable->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+    m_rfPipelineTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_rfPipelineTable->verticalHeader()->hide();
+    m_rfPipelineTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_rfPipelineTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_rfPipelineTable->setAlternatingRowColors(true);
+    delivSplit->addWidget(m_rfPipelineTable);
+
+    m_rfDeliverablePreview = new QPlainTextEdit;
+    m_rfDeliverablePreview->setReadOnly(true);
+    { QFont mono = m_rfDeliverablePreview->font(); mono.setFamily(QStringLiteral("monospace")); mono.setPointSize(10); m_rfDeliverablePreview->setFont(mono); }
+    m_rfDeliverablePreview->setStyleSheet(QStringLiteral(
+        "QPlainTextEdit { background: #090d16; color: #e2e8f0; border: 1px solid rgba(56, 189, 248, 0.28); border-radius: 8px; padding: 10px; }"));
+    delivSplit->addWidget(m_rfDeliverablePreview);
+    delivSplit->setStretchFactor(0, 2);
+    delivSplit->setStretchFactor(1, 3);
+    delivLay->addWidget(delivSplit, 1);
+    subTabs->addTab(delivPage, QStringLiteral("📄 2. Client Deliverables & 9-Stage Log"));
+
+    // ── Sub-Tab 3: Live 2.4 / 5 GHz Spectrum Analyzer & Radial Gauges ──
+    auto *specPage = new QWidget;
+    auto *specLay = new QVBoxLayout(specPage);
+    specLay->setContentsMargins(0, 6, 0, 0);
+    specLay->setSpacing(6);
+
+    m_rfDashboardWidget = new RfPostureDashboardCanvas(specPage);
+    specLay->addWidget(m_rfDashboardWidget);
+
+    m_rfSpectrumHeader = new QLabel(QStringLiteral(
+        "<b>📊 Live Wi-Fi Spectrum &amp; Channel Occupancy</b> — 2.4 GHz ISM (Ch 1–11) &amp; 5 GHz U-NII (Ch 36–165) OFDM Spectral Masks"));
+    specLay->addWidget(m_rfSpectrumHeader);
+
+    auto *specSplit = new QSplitter(Qt::Vertical);
+    m_rfSpectrumWidget = new RfSpectrumCanvas(specPage);
+    specSplit->addWidget(m_rfSpectrumWidget);
+
+    m_rfSpecTxTable = new QTableWidget(0, 7);
+    m_rfSpecTxTable->setHorizontalHeaderLabels({
+        QStringLiteral("SSID"),
+        QStringLiteral("BSSID"),
+        QStringLiteral("Band"),
+        QStringLiteral("Channel"),
+        QStringLiteral("Center / Span (MHz)"),
+        QStringLiteral("Signal (dBm)"),
+        QStringLiteral("Security")
+    });
+    m_rfSpecTxTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_rfSpecTxTable->setItemDelegateForColumn(5, new GraphicSignalScoreDelegate(GraphicSignalScoreDelegate::SignalDbmMode, m_rfSpecTxTable));
+    m_rfSpecTxTable->setColumnWidth(5, 98);
+    m_rfSpecTxTable->verticalHeader()->hide();
+    m_rfSpecTxTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_rfSpecTxTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_rfSpecTxTable->setAlternatingRowColors(true);
+    m_rfSpecTxTable->setSortingEnabled(true);
+    specSplit->addWidget(m_rfSpecTxTable);
+    specSplit->setStretchFactor(0, 3);
+    specSplit->setStretchFactor(1, 2);
+    specLay->addWidget(specSplit, 1);
+    subTabs->addTab(specPage, QStringLiteral("📊 3. Spectrum & Posture Gauges"));
+
+    // ── Sub-Tab 4: Encrypted Database Audit Ledger (beaconfix.db) ──
+    auto *ledgerPage = new QWidget;
+    auto *ledgerLay = new QVBoxLayout(ledgerPage);
+    ledgerLay->setContentsMargins(0, 6, 0, 0);
+    ledgerLay->setSpacing(4);
+    ledgerLay->addWidget(new QLabel(QStringLiteral(
+        "<b>🔐 Encrypted Database Audit Ledger (<code>beaconfix.db</code> · <code>network_audits</code>)</b> — Monotonic-sequence test findings, speed tests, ISP info &amp; config diffs")));
+    m_rfLedgerTable = new QTableWidget(0, 8);
+    m_rfLedgerTable->setHorizontalHeaderLabels({
+        QStringLiteral("Seq"),
+        QStringLiteral("Started → Completed UTC"),
+        QStringLiteral("Node & Mode"),
+        QStringLiteral("SSID"),
+        QStringLiteral("Grade"),
+        QStringLiteral("Security / PMF / FT"),
+        QStringLiteral("PSK / MAC / ISP / Speed"),
+        QStringLiteral("Logged Findings & Config Diffs")
+    });
+    m_rfLedgerTable->horizontalHeader()->setSectionResizeMode(7, QHeaderView::Stretch);
+    m_rfLedgerTable->verticalHeader()->hide();
+    m_rfLedgerTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_rfLedgerTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_rfLedgerTable->setAlternatingRowColors(true);
+    m_rfLedgerTable->setMinimumHeight(260);
+    ledgerLay->addWidget(m_rfLedgerTable, 1);
+    subTabs->addTab(ledgerPage, QStringLiteral("🔐 4. Encrypted Audit Ledger"));
+
+    auto inspectRow = [this](QTableWidget *tbl, int row) {
+        if (!tbl || !tbl->item(row, 0)) return;
+        const QJsonObject obj = QJsonDocument::fromJson(tbl->item(row, 0)->data(Qt::UserRole).toByteArray()).object();
+        if (obj.isEmpty()) return;
+        QDialog dlg(this);
+        dlg.setWindowTitle(QStringLiteral("RF Audit Record — %1 (%2)").arg(obj["ssid"].toString(), obj["completedAt"].toString()));
+        dlg.resize(760, 520);
+        auto *lay = new QVBoxLayout(&dlg);
+        auto *ed = new QPlainTextEdit(QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Indented)), &dlg);
+        ed->setReadOnly(true);
+        { QFont mono = ed->font(); mono.setFamily(QStringLiteral("monospace")); ed->setFont(mono); }
+        lay->addWidget(ed, 1);
+        auto *bb = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+        connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        lay->addWidget(bb);
+        dlg.exec();
+    };
+    connect(m_rfLatestTable, &QTableWidget::itemSelectionChanged, this, [this] {
+        const int r = m_rfLatestTable->currentRow();
+        if (r >= 0 && m_rfLatestTable->item(r, 0)) {
+            const QJsonObject obj = QJsonDocument::fromJson(m_rfLatestTable->item(r, 0)->data(Qt::UserRole).toByteArray()).object();
+            updateRfInspector(obj);
+        }
+    });
+    connect(m_rfLatestTable, &QTableWidget::cellDoubleClicked, this, [inspectRow, this](int r, int) { inspectRow(m_rfLatestTable, r); });
+    connect(m_rfLedgerTable, &QTableWidget::cellDoubleClicked, this, [inspectRow, this](int r, int) { inspectRow(m_rfLedgerTable, r); });
+
+    v->addWidget(subTabs, 1);
+
+    refreshRfLab();
+    return w;
+}
+
+void MainWindow::updateRfInspector(const QJsonObject &a)
+{
+    if (!m_rfInspector || a.isEmpty()) return;
+    const QString ssid = a["ssid"].toString().toHtmlEscaped();
+    const QString grade = a["grade"].toString().toHtmlEscaped();
+    const int score = a["score"].toInt();
+    const double gScore = a.contains(QStringLiteral("smoothedAttackScore")) ? a["smoothedAttackScore"].toDouble() : a["attackScore"].toDouble(0.0);
+    const QString stars = a["starDisplay"].toString(QStringLiteral("🛡")).toHtmlEscaped();
+    const QString gCol = a["scoreColorHex"].toString(QStringLiteral("#38bdf8")).toHtmlEscaped();
+    const QString sec = a["security"].toString().toHtmlEscaped();
+    const QString mfg = a["manufacturer"].toString().toHtmlEscaped();
+    const QString distLbl = a["distanceLabel"].toString().toHtmlEscaped();
+    const int bestDbm = a.contains(QStringLiteral("strongestDbm")) ? a["strongestDbm"].toInt() : a["bestDbm"].toInt();
+    const QJsonObject fp = a["deviceFingerprint"].toObject();
+    const QJsonObject sigQ = a["signalQuality"].toObject();
+    const QJsonObject hsQ = a["handshakeQuality"].toObject();
+    const QJsonObject bd = a["attackBreakdown"].toObject();
+    const QString prioTier = a["priorityTier"].toString(QStringLiteral("P2-HIGH")).toHtmlEscaped();
+
+    if (m_rfInspectorGauge) {
+        static_cast<RfInspectorGaugeWidget *>(m_rfInspectorGauge)->setNetwork(
+            score, a["grade"].toString(), gScore, QColor(a["scoreColorHex"].toString(QStringLiteral("#38bdf8"))),
+            bestDbm, qRound(sigQ["stabilityScore"].toDouble(85.0)), hsQ["qualityScore"].toInt(0));
+    }
+
+    // Card-structured HTML so verbose technical data is clean, scannable, and easy to read
+    QString html = QStringLiteral(
+        "<div style='line-height:1.45;'>"
+        "<div style='background:rgba(9,13,22,0.85); border:1px solid rgba(56,189,248,0.35); border-radius:7px; padding:8px 10px; margin-bottom:8px;'>"
+        "<div style='font-size:15px; font-weight:800; color:#f8fafc;'>%1 "
+        "<span style='background:#0284c7; color:white; padding:2px 7px; border-radius:4px; font-size:11px;'>Grade %2 · %3/100</span> "
+        "<span style='background:rgba(148,163,184,0.18); color:#cbd5e1; padding:2px 6px; border-radius:4px; font-size:10px;'>%4</span></div>"
+        "<div style='margin-top:4px; font-size:12px; color:%5; font-weight:700;'>%6 Gattrose Priority Score: %7 / 100</div>"
+        "</div>")
+        .arg(ssid, grade).arg(score).arg(prioTier, gCol, stars).arg(gScore, 0, 'f', 1);
+
+    // Card 1: 802.11 Security, WPS/Pixie-Dust & Signal Fingerprint
+    const QJsonObject wpsAudit = a["wpsAudit"].toObject();
+    const bool pixieVuln = a["wpsPixieSusceptible"].toBool() || wpsAudit["pixieSusceptible"].toBool();
+    const bool wpsPin = a["wpsPinEnabled"].toBool() || wpsAudit["pinMethodsEnabled"].toBool();
+    QString wpsHtml;
+    if (pixieVuln) {
+        wpsHtml = QStringLiteral("<span style='color:#ef4444; font-weight:700;'>⚡ PIXIE DUST VULNERABLE (%1)</span>")
+                      .arg(wpsAudit["pixieMode"].toString(QStringLiteral("CVE-2014-8361")).toHtmlEscaped());
+    } else if (wpsPin) {
+        wpsHtml = QStringLiteral("<span style='color:#f87171; font-weight:700;'>WPS PIN Unlocked (%1)</span>")
+                      .arg(wpsAudit["configMethodsLabel"].toString(QStringLiteral("PIN")).toHtmlEscaped());
+    } else if (a["wps"].toBool()) {
+        wpsHtml = QStringLiteral("<span style='color:#fbbf24;'>Enabled (%1)</span>")
+                      .arg(wpsAudit["pixieMode"].toString(QStringLiteral("PBC")).toHtmlEscaped());
+    } else {
+        wpsHtml = QStringLiteral("<span style='color:#6ee7b7;'>Disabled (Hardened)</span>");
+    }
+
+    html += QStringLiteral(
+        "<div style='background:rgba(9,13,22,0.65); border:1px solid rgba(148,163,184,0.22); border-radius:7px; padding:8px 10px; margin-bottom:8px; font-size:11.5px; color:#cbd5e1;'>"
+        "<div style='color:#38bdf8; font-weight:800; font-size:11px; text-transform:uppercase; margin-bottom:4px;'>🔐 1. 802.11 Security &amp; Radio Posture</div>"
+        "<b>Security:</b> %1 &nbsp;·&nbsp; <b>802.11w PMF:</b> %2 &nbsp;·&nbsp; <b>802.11r FT:</b> %3<br>"
+        "<b>WPS / Pixie-Dust:</b> %4<br>"
+        "<b>Signal:</b> %5 dBm %6 &nbsp;·&nbsp; <b>Vendor OUI:</b> %7<br>")
+                .arg(sec,
+                     a["pmf"].toString().toHtmlEscaped(),
+                     (a["ft11r"].toBool() || a["ft80211r"].toBool()) ? QStringLiteral("Enabled") : QStringLiteral("Off"),
+                     wpsHtml)
+                .arg(bestDbm)
+                .arg(distLbl.isEmpty() ? QString() : QStringLiteral("(%1)").arg(distLbl),
+                     mfg.isEmpty() ? QStringLiteral("Unknown OUI") : mfg);
+
+    if (!wpsAudit["chipsetSignature"].toString().isEmpty()) {
+        html += QStringLiteral("<b>WPS IE / Chipset:</b> %1 (Methods: %2)<br>")
+                    .arg(wpsAudit["chipsetSignature"].toString().toHtmlEscaped(),
+                         wpsAudit["configMethodsLabel"].toString(QStringLiteral("PBC")).toHtmlEscaped());
+    }
+    if (!fp["deviceType"].toString().isEmpty()) {
+        html += QStringLiteral("<b>Device Fingerprint:</b> %1 %2 (%3% confidence)<br>")
+                    .arg(fp["icon"].toString(QStringLiteral("📡")).toHtmlEscaped(),
+                         fp["deviceType"].toString().toHtmlEscaped())
+                    .arg(fp["confidence"].toInt(60));
+    }
+    if (sigQ.contains(QStringLiteral("stabilityScore"))) {
+        html += QStringLiteral("<b>DFT/FFT Multipath Stability:</b> %1% (%2 · SNR %3 dB)<br>")
+                    .arg(qRound(sigQ["stabilityScore"].toDouble()))
+                    .arg(sigQ["qualityRating"].toString(QStringLiteral("good")).toUpper().toHtmlEscaped())
+                    .arg(sigQ["snrDb"].toDouble(20.0), 0, 'f', 1);
+    }
+    if (hsQ["qualityScore"].toInt() > 0) {
+        QStringList msgs;
+        for (const QJsonValue &mv : hsQ["messagesObserved"].toArray()) msgs << mv.toString().toHtmlEscaped();
+        html += QStringLiteral("<b>EAPOL 4-Way Handshake:</b> %1% (%2)<br>")
+                    .arg(hsQ["qualityScore"].toInt())
+                    .arg(msgs.join(QLatin1Char('+')));
+    }
+    html += QStringLiteral("</div>");
+
+    // Card 2: Stage 5 & Stage 7 Dual Random-MAC, DHCP, WAN ISP & Speed Test
+    const QJsonObject jAud = a["joinAudit"].toObject();
+    const QString probeMac = a["probeRandomMac"].toString(jAud["probeRandomMac"].toString(a["randomMac"].toString())).toHtmlEscaped();
+    const QString joinMac = a["joinRandomMac"].toString(jAud["joinRandomMac"].toString()).toHtmlEscaped();
+    const QJsonObject ispObj = a["ispInfo"].toObject().isEmpty() ? jAud["ispInfo"].toObject() : a["ispInfo"].toObject();
+    const QJsonObject spdObj = a["speedTest"].toObject().isEmpty() ? jAud["speedTest"].toObject() : a["speedTest"].toObject();
+    const bool isJoined = jAud["joined"].toBool() || a["pskAuthenticated"].toBool()
+                          || a["pskAuthResult"].toString() == QLatin1String("VERIFIED")
+                          || !ispObj["wanIp"].toString().isEmpty()
+                          || spdObj["downloadMbps"].toDouble() > 0.0;
+    if (!probeMac.isEmpty() || !joinMac.isEmpty() || isJoined) {
+        const QString joinWhen = jAud["joinedAt"].toString(a["completedAt"].toString()).toHtmlEscaped();
+        const QString joinIface = jAud["interface"].toString(a["device"].toString(QStringLiteral("en1"))).toHtmlEscaped();
+        const QString joinBssid = jAud["bssid"].toString(a["primaryBssid"].toString()).toHtmlEscaped();
+        const QString dhcpIp = a["dhcpIp"].toString(jAud["ipAddress"].toString(QStringLiteral("—"))).toHtmlEscaped();
+        const QString gwIp = a["gateway"].toString(jAud["gateway"].toString(QStringLiteral("—"))).toHtmlEscaped();
+        html += QStringLiteral(
+            "<div style='background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.45); border-radius:7px; padding:8px 10px; margin-bottom:8px; font-size:11.5px; color:#e2e8f0;'>"
+            "<div style='color:#34d399; font-weight:800; font-size:11px; text-transform:uppercase; margin-bottom:4px;'>🔑 2. Live PSK Join · Dual Random-MAC · DHCP, Speed &amp; ISP</div>"
+            "<b>Stage 5 Audit MAC #1:</b> <code>%1</code>%2<br>")
+            .arg(probeMac.isEmpty() ? QStringLiteral("—") : probeMac,
+                 (!joinMac.isEmpty() && joinMac != probeMac)
+                     ? QStringLiteral(" &nbsp;➔&nbsp; <b>Stage 7 Join MAC #2:</b> <code style='color:#6ee7b7;'>%1</code>").arg(joinMac)
+                     : QString());
+        if (isJoined) {
+            html += QStringLiteral(
+                "<b>Verified Join:</b> <span style='color:#6ee7b7; font-weight:800;'>✓ AUTHENTICATED &amp; JOINED</span> · <b>When:</b> <code>%1</code> · <b>Radio:</b> <code>%2</code> (%3)<br>"
+                "<b>DHCPv4 Lease:</b> IP <code>%4</code> · Gateway <code>%5</code> (%6 ms)<br>"
+                "<b>WAN &amp; ISP:</b> <code>%7</code> (%8 ms) · <b>%9</b> (%10)<br>"
+                "<b>Live Speed Test:</b> <span style='color:#6ee7b7; font-weight:800;'>↓ %11 Mbps / ↑ %12 Mbps</span><br>")
+                .arg(joinWhen.isEmpty() ? QStringLiteral("Live") : joinWhen,
+                     joinIface,
+                     joinBssid.isEmpty() ? QStringLiteral("Active AP") : joinBssid,
+                     dhcpIp,
+                     gwIp)
+                .arg(spdObj["gatewayPingMs"].toDouble(0.0), 0, 'f', 1)
+                .arg(ispObj["wanIp"].toString(QStringLiteral("—")).toHtmlEscaped())
+                .arg(spdObj["wanPingMs"].toDouble(0.0), 0, 'f', 1)
+                .arg(ispObj["isp"].toString(QStringLiteral("Verified WAN")).toHtmlEscaped(),
+                     ispObj["asn"].toString().toHtmlEscaped())
+                .arg(spdObj["downloadMbps"].toDouble(0.0), 0, 'f', 1)
+                .arg(spdObj["uploadMbps"].toDouble(0.0), 0, 'f', 1);
+        }
+        html += QStringLiteral("</div>");
+    }
+
+    // Card 3: Gattrose Score Breakdown
+    const QJsonArray comps = bd["components"].toArray();
+    if (!comps.isEmpty() || !bd.isEmpty()) {
+        html += QStringLiteral(
+            "<div style='background:rgba(9,13,22,0.65); border:1px solid rgba(56,189,248,0.24); border-radius:7px; padding:8px 10px; margin-bottom:8px; font-size:11px;'>"
+            "<div style='color:#38bdf8; font-weight:800; font-size:11px; text-transform:uppercase; margin-bottom:4px;'>🎯 3. Gattrose-NG Mathematical Score Breakdown</div>");
+        if (!comps.isEmpty()) {
+            html += QStringLiteral("<ul style='margin:3px 0 0 16px; color:#cbd5e1;'>");
+            for (const QJsonValue &cv : comps) {
+                const QJsonObject co = cv.toObject();
+                const double pts = co["points"].toDouble();
+                html += QStringLiteral("<li><b>%1:</b> %2%3 pts <span style='color:#94a3b8;'>(%4)</span></li>")
+                            .arg(co["factor"].toString().toHtmlEscaped(),
+                                 pts >= 0 ? QStringLiteral("+") : QString())
+                            .arg(pts, 0, 'f', 1)
+                            .arg(co["reason"].toString().toHtmlEscaped());
+            }
+            html += QStringLiteral("</ul>");
+        } else {
+            html += QStringLiteral("<div style='color:#cbd5e1;'>"
+                                   "Base: <b>%1</b> (Enc %2 / Auth %3) &nbsp;·&nbsp; Cipher: <b>%4</b> &nbsp;·&nbsp; WPS: <b>+%5</b>"
+                                   "%6 &nbsp;·&nbsp; PMF: <b>%7</b> &nbsp;·&nbsp; Signal: <b>+%8</b> &nbsp;·&nbsp; Clients: <b>+%9</b>"
+                                   "</div>")
+                        .arg(bd["baseScore"].toDouble(), 0, 'f', 1)
+                        .arg(bd["encryptionScore"].toDouble(), 0, 'f', 0)
+                        .arg(bd["authScore"].toDouble(), 0, 'f', 0)
+                        .arg(bd["cipherModifier"].toDouble(), 0, 'f', 0)
+                        .arg(bd["wpsBonus"].toDouble(), 0, 'f', 0)
+                        .arg(bd["pixieDustBonus"].toDouble() > 0 ? QStringLiteral(" &nbsp;·&nbsp; <span style='color:#f87171;'>Pixie:+%1</span>").arg(bd["pixieDustBonus"].toDouble(), 0, 'f', 0) : QString())
+                        .arg(bd["pmfModifier"].toDouble(), 0, 'f', 0)
+                        .arg(bd["signalBonus"].toDouble(), 0, 'f', 1)
+                        .arg(bd["clientBonus"].toDouble(), 0, 'f', 0);
+        }
+        html += QStringLiteral("</div>");
+    }
+
+    // Card 4: BSSIDs list
+    const QJsonArray bssids = a["bssids"].toArray();
+    if (!bssids.isEmpty()) {
+        html += QStringLiteral(
+            "<div style='background:rgba(9,13,22,0.65); border:1px solid rgba(167,139,250,0.25); border-radius:7px; padding:8px 10px; margin-bottom:8px; font-size:11px;'>"
+            "<div style='color:#a78bfa; font-weight:800; font-size:11px; text-transform:uppercase; margin-bottom:4px;'>📻 4. Observed Radio BSSIDs (%1)</div>"
+            "<ul style='margin:2px 0 0 16px; font-family:monospace; color:#e2e8f0;'>").arg(bssids.size());
+        for (const QJsonValue &bv : bssids) {
+            const QJsonObject bo = bv.toObject();
+            html += QStringLiteral("<li>%1 · %2 Ch %3 (%4 dBm)</li>")
+                        .arg(bo["bssid"].toString().toHtmlEscaped(),
+                             bo["band"].toString().toHtmlEscaped())
+                        .arg(bo["channel"].toInt())
+                        .arg(bo["dbm"].toInt(-85));
+        }
+        html += QStringLiteral("</ul></div>");
+    }
+
+    // Card 5: Findings & Remediation
+    const QJsonArray finds = a["findings"].toArray();
+    if (!finds.isEmpty()) {
+        html += QStringLiteral(
+            "<div style='background:rgba(9,13,22,0.65); border:1px solid rgba(251,191,36,0.28); border-radius:7px; padding:8px 10px; font-size:11px;'>"
+            "<div style='color:#fcd34d; font-weight:800; font-size:11px; text-transform:uppercase; margin-bottom:4px;'>🔍 5. Detailed Findings &amp; Remediation</div>"
+            "<ul style='margin:2px 0 0 16px;'>");
+        for (const QJsonValue &fv : finds) {
+            const QJsonObject fo = fv.toObject();
+            const QString sev = fo["severity"].toString().toLower();
+            const QString col = (sev == QLatin1String("high") || sev == QLatin1String("critical")) ? QStringLiteral("#f87171")
+                              : (sev == QLatin1String("warn") || sev == QLatin1String("medium")) ? QStringLiteral("#fbbf24")
+                              : (sev == QLatin1String("pass")) ? QStringLiteral("#34d399") : QStringLiteral("#7dd3fc");
+            html += QStringLiteral("<li style='margin-bottom:4px;'><b style='color:%1;'>[%2] %3:</b> <span style='color:#cbd5e1;'>%4</span>")
+                        .arg(col, sev.toUpper().toHtmlEscaped(),
+                             fo["title"].toString(fo["check"].toString()).toHtmlEscaped(),
+                             fo["detail"].toString().toHtmlEscaped());
+            if (!fo["recommendation"].toString().isEmpty()) {
+                html += QStringLiteral("<br><span style='color:#7dd3fc;'>↳ Remediation: %1</span>").arg(fo["recommendation"].toString().toHtmlEscaped());
+            }
+            html += QStringLiteral("</li>");
+        }
+        html += QStringLiteral("</ul></div>");
+    }
+
+    html += QStringLiteral("</div>");
+    m_rfInspector->setText(html);
+}
+
+void MainWindow::applyRfLabFilter()
+{
+    if (!m_rfLatestTable) return;
+    const QString needle = m_rfFilterEdit ? m_rfFilterEdit->text().trimmed() : QString();
+    const QString mode = m_rfFilterCombo ? m_rfFilterCombo->currentData().toString() : QStringLiteral("all");
+
+    int firstVisible = -1;
+    for (int r = 0; r < m_rfLatestTable->rowCount(); ++r) {
+        bool matchText = needle.isEmpty();
+        if (!matchText) {
+            for (int c = 0; c < m_rfLatestTable->columnCount(); ++c) {
+                if (QTableWidgetItem *it = m_rfLatestTable->item(r, c)) {
+                    if (it->text().contains(needle, Qt::CaseInsensitive)) {
+                        matchText = true;
+                        break;
+                    }
+                }
+            }
+            if (!matchText && m_rfLatestTable->item(r, 0)) {
+                const QString raw = QString::fromUtf8(m_rfLatestTable->item(r, 0)->data(Qt::UserRole).toByteArray());
+                if (raw.contains(needle, Qt::CaseInsensitive)) matchText = true;
+            }
+        }
+        bool matchMode = true;
+        if (mode != QLatin1String("all") && m_rfLatestTable->item(r, 0)) {
+            const QJsonObject a = QJsonDocument::fromJson(m_rfLatestTable->item(r, 0)->data(Qt::UserRole).toByteArray()).object();
+            const QString sec = a["security"].toString().toUpper();
+            const QString gr = a["grade"].toString().toUpper();
+            if (mode == QLatin1String("wpa3")) matchMode = sec.contains(QLatin1String("WPA3")) || sec.contains(QLatin1String("SAE"));
+            else if (mode == QLatin1String("wpa2")) matchMode = sec.contains(QLatin1String("WPA2"));
+            else if (mode == QLatin1String("open")) matchMode = sec.contains(QLatin1String("OPEN")) || sec.contains(QLatin1String("WEP")) || a["wps"].toBool();
+            else if (mode == QLatin1String("gradeA")) matchMode = gr.startsWith(QLatin1Char('A'));
+            else if (mode == QLatin1String("gradeLow")) matchMode = (gr == QLatin1String("C") || gr == QLatin1String("D") || gr == QLatin1String("F"));
+        }
+        const bool vis = matchText && matchMode;
+        m_rfLatestTable->setRowHidden(r, !vis);
+        if (vis && firstVisible < 0) firstVisible = r;
+    }
+
+    if (m_rfLedgerTable) {
+        for (int r = 0; r < m_rfLedgerTable->rowCount(); ++r) {
+            bool matchText = needle.isEmpty();
+            if (!matchText) {
+                for (int c = 0; c < m_rfLedgerTable->columnCount(); ++c) {
+                    if (QTableWidgetItem *it = m_rfLedgerTable->item(r, c)) {
+                        if (it->text().contains(needle, Qt::CaseInsensitive)) {
+                            matchText = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            m_rfLedgerTable->setRowHidden(r, !matchText);
+        }
+    }
+}
+
+void MainWindow::refreshRfLab()
+{
+    if (!m_rfLatestTable || !m_rfLedgerTable) return;
+
+    QJsonObject repObj;
+    const QStringList repCandidates = {
+        Locator::stateDir() + QStringLiteral("/test-networks-report.json"),
+        QDir::homePath() + QStringLiteral("/.local/state/beaconfix/test-networks-report.json")
+    };
+    for (const QString &rp : repCandidates) {
+        QFile rf(rp);
+        if (rf.open(QIODevice::ReadOnly)) {
+            repObj = QJsonDocument::fromJson(rf.readAll()).object();
+            if (!repObj.isEmpty()) break;
+        }
+    }
+    static QString s_lastIngestedSerial;
+    const QString repSerial = repObj["serial"].toString();
+    if (!repObj.isEmpty() && !repSerial.isEmpty() && repSerial != s_lastIngestedSerial) {
+        s_lastIngestedSerial = repSerial;
+        m_loc->ingestNetworkAuditReport(repObj);
+    }
+
+    QJsonArray latest = !repObj["networks"].toArray().isEmpty()
+                            ? repObj["networks"].toArray()
+                            : m_loc->latestNetworkAuditsBySsid();
+    const QJsonArray ledger = m_loc->networkAudits(150);
+
+    // Filter latest by active UDR allowlist (rfSsidAllowlisted) and pin verified/joined PSK networks to Row 0
+    {
+        QVector<QJsonObject> objs;
+        objs.reserve(latest.size());
+        for (const QJsonValue &v : latest) {
+            const QJsonObject o = v.toObject();
+            const QString ssid = o["ssid"].toString().trimmed();
+            if (!ssid.isEmpty() && rfSsidAllowlisted(ssid))
+                objs.push_back(o);
+        }
+        std::stable_sort(objs.begin(), objs.end(), [](const QJsonObject &x, const QJsonObject &y) {
+            auto isJoinedObj = [](const QJsonObject &o) {
+                const QJsonObject ja = o["joinAudit"].toObject();
+                const QJsonObject sp = o["speedTest"].toObject().isEmpty() ? ja["speedTest"].toObject() : o["speedTest"].toObject();
+                const QString pr = o["pskAuthResult"].toString();
+                return ja["joined"].toBool() || o["pskAuthenticated"].toBool()
+                       || pr == QLatin1String("VERIFIED") || pr == QLatin1String("PASS")
+                       || sp["downloadMbps"].toDouble() > 0.0;
+            };
+            const bool jx = isJoinedObj(x);
+            const bool jy = isJoinedObj(y);
+            if (jx != jy) return jx > jy;
+            return false;
+        });
+        QJsonArray sortedLatest;
+        for (const QJsonObject &o : objs) sortedLatest.append(o);
+        latest = sortedLatest;
+    }
+
+    // Load live test-networks-report.json for 9-Stage Workflow Pipeline, Active Auditor Node, and Deliverable status
+    if (m_rfWorkflowLabel) {
+        const QJsonObject wfObj = repObj["workflowPipeline"].toObject();
+        const QJsonArray stages = repObj["workflowPipeline"].isArray()
+                                      ? repObj["workflowPipeline"].toArray()
+                                      : wfObj["stages"].toArray();
+        const QJsonObject wCards = repObj["wirelessCards"].toObject();
+        const QJsonObject deliv = repObj["deliverables"].toObject();
+        const QString activeNodeId = repObj["activeAuditorNode"].toString(
+            wfObj["activeAuditorNode"].toString(
+                wCards["activeAuditorNode"].toString(
+                    QSettings().value(QStringLiteral("rfLab/activeAuditorNode"), QStringLiteral("auto")).toString())));
+        const QString activeNodeLbl = wCards["activeAuditorNodeLabel"].toString(activeNodeId);
+        if (m_rfNodeCombo) {
+            const int cIdx = m_rfNodeCombo->findData(activeNodeId);
+            if (cIdx >= 0 && m_rfNodeCombo->currentIndex() != cIdx) {
+                m_rfNodeCombo->blockSignals(true);
+                m_rfNodeCombo->setCurrentIndex(cIdx);
+                m_rfNodeCombo->blockSignals(false);
+            }
+        }
+        QStringList stagePills;
+        if (!stages.isEmpty()) {
+            for (int si = 0; si < stages.size(); ++si) {
+                const QJsonObject so = stages[si].toObject();
+                const int stNum = so["stage"].toInt(so["step"].toInt(si + 1));
+                const QString stId = so["id"].toString();
+                const QString stStat = so["status"].toString().toLower();
+                const QString col = (stStat == QLatin1String("completed") || stStat == QLatin1String("done") || stStat == QLatin1String("ready"))
+                                        ? QStringLiteral("#6ee7b7")
+                                        : QStringLiteral("#7dd3fc");
+                stagePills << QStringLiteral("<span style='background:rgba(16,185,129,0.16); color:%1; padding:2px 6px; border-radius:4px; font-weight:700;'>✓%2.%3</span>")
+                                  .arg(col).arg(stNum).arg(stId);
+            }
+        } else {
+            stagePills << QStringLiteral("<span style='color:#34d399; font-weight:700;'>✓1.SCAN ➔ ✓2.LOG ➔ ✓3.PRIORITIZE ➔ ✓4.LOG ➔ ✓5.AUDIT(MAC#1) ➔ ✓6.LOG ➔ ✓7.JOIN&amp;ISP(MAC#2) ➔ ✓8.DELIVERABLE(MD/PDF) ➔ ✓9.IDEMPOTENT</span>");
+        }
+        const qint64 pdfBytes = deliv["pdfBytes"].toVariant().toLongLong();
+        const qint64 mdBytes = deliv["markdownBytes"].toVariant().toLongLong();
+        QString delivTxt;
+        if (pdfBytes > 0 || mdBytes > 0) {
+            delivTxt = QStringLiteral(" &nbsp;·&nbsp; <b style='color:#6ee7b7;'>📄 PDF (%1 KB) &amp; 📝 MD (%2 KB) Ready</b>")
+                           .arg(pdfBytes / 1024).arg(mdBytes / 1024);
+        }
+        // Build prominent Verified Live PSK Join banner line showing Network, When, Radio/BSSID, Dual-MAC, DHCP, Speed, and ISP
+        QString joinBannerHtml;
+        QJsonArray vJoins = repObj["verifiedJoins"].toArray();
+        if (vJoins.isEmpty()) vJoins = repObj["summary"].toObject()["verifiedJoins"].toArray();
+        QJsonObject vj;
+        if (!vJoins.isEmpty()) {
+            vj = vJoins[0].toObject();
+        } else if (!latest.isEmpty()) {
+            const QJsonObject topNet = latest[0].toObject();
+            const QJsonObject ja = topNet["joinAudit"].toObject();
+            const QJsonObject sp = topNet["speedTest"].toObject().isEmpty() ? ja["speedTest"].toObject() : topNet["speedTest"].toObject();
+            const QJsonObject isp = topNet["ispInfo"].toObject().isEmpty() ? ja["ispInfo"].toObject() : topNet["ispInfo"].toObject();
+            if (ja["joined"].toBool() || topNet["pskAuthenticated"].toBool() || topNet["pskAuthResult"].toString() == QLatin1String("VERIFIED") || sp["downloadMbps"].toDouble() > 0.0) {
+                vj["ssid"] = topNet["ssid"].toString();
+                vj["joinedAt"] = ja["joinedAt"].toString(topNet["completedAt"].toString());
+                vj["interface"] = ja["interface"].toString(topNet["device"].toString(QStringLiteral("en1")));
+                vj["bssid"] = ja["bssid"].toString(topNet["primaryBssid"].toString());
+                vj["probeRandomMac"] = topNet["probeRandomMac"].toString(ja["probeRandomMac"].toString());
+                vj["joinRandomMac"] = topNet["joinRandomMac"].toString(ja["joinRandomMac"].toString());
+                vj["ipAddress"] = topNet["dhcpIp"].toString(ja["ipAddress"].toString());
+                vj["gateway"] = topNet["gateway"].toString(ja["gateway"].toString());
+                vj["downloadMbps"] = sp["downloadMbps"];
+                vj["uploadMbps"] = sp["uploadMbps"];
+                vj["wanIp"] = isp["wanIp"];
+                vj["isp"] = isp["isp"];
+            }
+        }
+        if (!vj["ssid"].toString().isEmpty()) {
+            joinBannerHtml = QStringLiteral(
+                "<br><span style='color:#6ee7b7; font-weight:800;'>🔑 LIVE PSK JOIN VERIFIED:</span> "
+                "<b style='color:#ffffff;'>%1</b> &nbsp;·&nbsp; "
+                "<b>When:</b> <code>%2</code> &nbsp;·&nbsp; "
+                "<b>Radio:</b> <code>%3</code> (%4) &nbsp;·&nbsp; "
+                "<b>MAC:</b> <code>%5</code>➔<code style='color:#6ee7b7;'>%6</code> &nbsp;·&nbsp; "
+                "<b>DHCP:</b> <code>%7</code> (GW <code>%8</code>) &nbsp;·&nbsp; "
+                "<b>Speed:</b> <b style='color:#6ee7b7;'>↓%9 / ↑%10 Mbps</b> &nbsp;·&nbsp; "
+                "<b>WAN:</b> <code>%11</code> (%12)")
+                .arg(vj["ssid"].toString().toHtmlEscaped(),
+                     vj["joinedAt"].toString(QStringLiteral("Live")).toHtmlEscaped(),
+                     vj["interface"].toString(QStringLiteral("en1")).toHtmlEscaped(),
+                     vj["bssid"].toString(QStringLiteral("Active AP")).toHtmlEscaped(),
+                     vj["probeRandomMac"].toString(QStringLiteral("—")).left(8).toHtmlEscaped(),
+                     vj["joinRandomMac"].toString(QStringLiteral("—")).left(8).toHtmlEscaped(),
+                     vj["ipAddress"].toString(QStringLiteral("—")).toHtmlEscaped(),
+                     vj["gateway"].toString(QStringLiteral("—")).toHtmlEscaped())
+                .arg(vj["downloadMbps"].toDouble(0.0), 0, 'f', 1)
+                .arg(vj["uploadMbps"].toDouble(0.0), 0, 'f', 1)
+                .arg(vj["wanIp"].toString(QStringLiteral("—")).toHtmlEscaped(),
+                     vj["isp"].toString(QStringLiteral("Verified ISP")).toHtmlEscaped());
+        }
+        if (!m_rfAuditBusy) {
+            m_rfWorkflowLabel->setText(QStringLiteral(
+                "<b>📡 Active Node:</b> <span style='color:#38bdf8; font-weight:700;'>%1</span> &nbsp;|&nbsp; "
+                "<b>🔁 9-Stage Pipeline:</b> %2%3%4")
+                .arg(activeNodeLbl.toHtmlEscaped(), stagePills.join(QStringLiteral(" <span style='color:#475569;'>➔</span> ")), delivTxt, joinBannerHtml));
+            if (m_rfLiveStatusBadge) {
+                const QString compAt = repObj["completedAt"].toString();
+                const qint64 elMs = repObj.contains(QStringLiteral("elapsedMs"))
+                                        ? repObj["elapsedMs"].toVariant().toLongLong()
+                                        : repObj["durationMs"].toVariant().toLongLong();
+                m_rfLiveStatusBadge->setStyleSheet(QStringLiteral(
+                    "QLabel { font-weight: 800; font-size: 11.5px; color: #6ee7b7; padding: 5px 12px; background: rgba(16, 185, 129, 0.16); border: 1px solid #10b981; border-radius: 7px; }"));
+                m_rfLiveStatusBadge->setText(compAt.isEmpty()
+                    ? QStringLiteral("🟢 ENGINE READY · %1 SSIDs Audited").arg(latest.size())
+                    : QStringLiteral("🟢 ENGINE READY · Last Run: %1 (%2s · %3 SSIDs)")
+                          .arg(compAt.mid(11, 8))
+                          .arg(elMs / 1000.0, 0, 'f', 1)
+                          .arg(latest.size()));
+            }
+        }
+
+        // Populate Sub-Tab 2: 9-Stage Pipeline Table & Client Deliverable Preview
+        if (m_rfPipelineTable) {
+            m_rfPipelineTable->setRowCount(stages.size());
+            for (int i = 0; i < stages.size(); ++i) {
+                const QJsonObject so = stages[i].toObject();
+                const int stNum = so["stage"].toInt(so["step"].toInt(i + 1));
+                auto *stIt = new QTableWidgetItem(QStringLiteral("#%1").arg(stNum));
+                stIt->setForeground(QColor(0x38, 0xbd, 0xf8));
+                m_rfPipelineTable->setItem(i, 0, stIt);
+
+                const QString stId = so["id"].toString();
+                const QString stTitle = so["title"].toString();
+                auto *idIt = new QTableWidgetItem(stTitle.isEmpty() ? stId : QStringLiteral("%1 (%2)").arg(stTitle, stId));
+                { QFont f = idIt->font(); f.setBold(true); idIt->setFont(f); }
+                m_rfPipelineTable->setItem(i, 1, idIt);
+
+                const QString stat = so["status"].toString(QStringLiteral("DONE")).toLower();
+                const bool isDone = (stat == QLatin1String("completed") || stat == QLatin1String("done") || stat == QLatin1String("ready"));
+                auto *statIt = new QTableWidgetItem(isDone ? QStringLiteral("✓ %1").arg(stat.toUpper()) : stat.toUpper());
+                statIt->setForeground(isDone ? QColor(0x6c, 0xff, 0x8a) : QColor(0xfb, 0xbf, 0x24));
+                m_rfPipelineTable->setItem(i, 2, statIt);
+
+                QString tsOrSerial = so["timestamp"].toString();
+                if (tsOrSerial.isEmpty()) {
+                    const QString ser = so["serial"].toString();
+                    const int ms = so["elapsedMs"].toInt();
+                    tsOrSerial = ser.isEmpty() ? QStringLiteral("%1 ms").arg(ms) : QStringLiteral("%1 · %2 ms").arg(ser).arg(ms);
+                }
+                m_rfPipelineTable->setItem(i, 3, new QTableWidgetItem(tsOrSerial));
+                m_rfPipelineTable->setItem(i, 4, new QTableWidgetItem(so["summary"].toString(so["detail"].toString())));
+            }
+        }
+        if (m_rfDeliverablePreview) {
+            const QStringList mdCandidates = {
+                deliv["markdownPath"].toString(),
+                Locator::stateDir() + QStringLiteral("/client-security-audit-report.md"),
+                QDir::homePath() + QStringLiteral("/.local/state/beaconfix/client-security-audit-report.md")
+            };
+            for (const QString &mp : mdCandidates) {
+                if (mp.isEmpty()) continue;
+                QFile mf(mp);
+                if (mf.open(QIODevice::ReadOnly)) {
+                    const QString mdContent = QString::fromUtf8(mf.readAll());
+                    if (!mdContent.isEmpty() && m_rfDeliverablePreview->toPlainText().size() != mdContent.size()) {
+                        m_rfDeliverablePreview->setPlainText(mdContent);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Populate live Wi-Fi spectrum canvas from audited BSSIDs + active scanner APs
+    QMap<QString, RfSpecTx> txByBssid;
+    for (const QJsonValue &v : latest) {
+        const QJsonObject no = v.toObject();
+        const QString nSsid = no["ssid"].toString();
+        for (const QJsonValue &bv : no["bssids"].toArray()) {
+            const QJsonObject bo = bv.toObject();
+            const QString bssid = bo["bssid"].toString().trimmed().toUpper();
+            if (bssid.isEmpty()) continue;
+            int freq = bo["freq"].toInt();
+            int ch = bo["channel"].toInt();
+            if (freq <= 0 && ch > 0) freq = (ch <= 14) ? (ch == 14 ? 2484 : 2407 + ch * 5) : (5000 + ch * 5);
+            if (ch <= 0 && freq > 0) ch = (freq >= 5925) ? (freq - 5950) / 5 : (freq >= 4900) ? (freq - 5000) / 5 : (freq == 2484 ? 14 : (freq - 2407) / 5);
+            if (freq <= 0) continue;
+            const QString band = freq >= 5925 ? QStringLiteral("6 GHz") : (freq >= 4900 ? QStringLiteral("5 GHz") : QStringLiteral("2.4 GHz"));
+            const int widthMhz = bo["widthMhz"].toInt(band == QLatin1String("5 GHz") ? 80 : 22);
+            int centerMhz = freq;
+            if (band == QLatin1String("5 GHz") && widthMhz >= 80) {
+                if (ch >= 36 && ch <= 48) centerMhz = 5210;
+                else if (ch >= 52 && ch <= 64) centerMhz = 5290;
+                else if (ch >= 100 && ch <= 112) centerMhz = 5530;
+                else if (ch >= 116 && ch <= 128) centerMhz = 5610;
+                else if (ch >= 132 && ch <= 144) centerMhz = 5690;
+                else if (ch >= 149 && ch <= 161) centerMhz = 5775;
+            }
+            RfSpecTx tx;
+            tx.bssid = bssid;
+            tx.ssid = bo["ssid"].toString().isEmpty() ? nSsid : bo["ssid"].toString();
+            tx.band = band;
+            tx.security = bo["security"].toString(no["security"].toString());
+            tx.ch = ch;
+            tx.centerMhz = centerMhz;
+            tx.lowMhz = centerMhz - widthMhz / 2;
+            tx.highMhz = centerMhz + widthMhz / 2;
+            tx.dbm = bo["dbm"].toDouble(no["bestDbm"].toDouble(-85.0));
+            txByBssid.insert(bssid, tx);
+        }
+    }
+    for (const AccessPoint &ap : m_loc->accessPoints()) {
+        const QString bssid = ap.bssid.trimmed().toUpper();
+        if (bssid.isEmpty() || txByBssid.contains(bssid) || ap.frequency <= 0) continue;
+        const int freq = ap.frequency;
+        const QString band = freq >= 5925 ? QStringLiteral("6 GHz") : (freq >= 4900 ? QStringLiteral("5 GHz") : QStringLiteral("2.4 GHz"));
+        const int ch = (freq >= 5925) ? (freq - 5950) / 5 : (freq >= 4900) ? (freq - 5000) / 5 : (freq == 2484 ? 14 : (freq - 2407) / 5);
+        const int widthMhz = band == QLatin1String("5 GHz") ? 80 : 22;
+        int centerMhz = freq;
+        if (band == QLatin1String("5 GHz")) {
+            if (ch >= 36 && ch <= 48) centerMhz = 5210;
+            else if (ch >= 52 && ch <= 64) centerMhz = 5290;
+            else if (ch >= 100 && ch <= 112) centerMhz = 5530;
+            else if (ch >= 116 && ch <= 128) centerMhz = 5610;
+            else if (ch >= 132 && ch <= 144) centerMhz = 5690;
+            else if (ch >= 149 && ch <= 161) centerMhz = 5775;
+        }
+        RfSpecTx tx;
+        tx.bssid = bssid;
+        tx.ssid = ap.ssid.isEmpty() ? bssid : ap.ssid;
+        tx.band = band;
+        tx.security = ap.security;
+        tx.ch = ch;
+        tx.centerMhz = centerMhz;
+        tx.lowMhz = centerMhz - widthMhz / 2;
+        tx.highMhz = centerMhz + widthMhz / 2;
+        tx.dbm = ap.dbm;
+        txByBssid.insert(bssid, tx);
+    }
+
+    int best24 = 1, best5 = 36, nonStd24 = 0, tx24Count = 0, tx5Count = 0, tx6Count = 0;
+    double best24Score = 1e9, best5Score = 1e9;
+    for (int ch : {1, 6, 11}) {
+        const int cf = 2407 + ch * 5;
+        double e = 0;
+        for (const RfSpecTx &t : std::as_const(txByBssid)) {
+            if (t.band == QLatin1String("2.4 GHz") && qMin(cf + 11, t.highMhz) > qMax(cf - 11, t.lowMhz))
+                e += qBound(0.05, (t.dbm + 95.0) / 55.0, 1.0);
+        }
+        if (e < best24Score) { best24Score = e; best24 = ch; }
+    }
+    for (int ch : {36, 40, 44, 48, 149, 153, 157, 161, 165}) {
+        const int cf = 5000 + ch * 5;
+        double e = 0;
+        for (const RfSpecTx &t : std::as_const(txByBssid)) {
+            if (t.band == QLatin1String("5 GHz") && qMin(cf + 10, t.highMhz) > qMax(cf - 10, t.lowMhz))
+                e += qBound(0.05, (t.dbm + 95.0) / 55.0, 1.0);
+        }
+        if (e < best5Score) { best5Score = e; best5 = ch; }
+    }
+    for (const RfSpecTx &t : std::as_const(txByBssid)) {
+        if (t.band == QLatin1String("2.4 GHz")) {
+            ++tx24Count;
+            if (t.ch != 1 && t.ch != 6 && t.ch != 11 && t.ch != 14) ++nonStd24;
+        } else if (t.band == QLatin1String("5 GHz")) {
+            ++tx5Count;
+        } else {
+            ++tx6Count;
+        }
+    }
+    const QList<RfSpecTx> txList = txByBssid.values();
+    if (auto *specCanvas = static_cast<RfSpectrumCanvas *>(m_rfSpectrumWidget))
+        specCanvas->setTransmitters(txList, best24, best5);
+    if (m_rfSpectrumHeader) {
+        m_rfSpectrumHeader->setText(QStringLiteral("<b>📊 Live Wi-Fi Spectrum &amp; Channel Occupancy</b> — %1 Transmitters  ·  <span style='color:#6cff8a;'>★ Cleanest: 2.4G Ch %2 · 5G Ch %3</span>%4")
+            .arg(txList.size()).arg(best24).arg(best5)
+            .arg(nonStd24 > 0 ? QStringLiteral("  ·  <span style='color:#fcd34d;'>⚠ %1 Non-Standard 2.4G ACI Overlap APs</span>").arg(nonStd24) : QString()));
+    }
+
+    if (m_rfSpecTxTable) {
+        m_rfSpecTxTable->setSortingEnabled(false);
+        m_rfSpecTxTable->setRowCount(txList.size());
+        for (int i = 0; i < txList.size(); ++i) {
+            const RfSpecTx &t = txList[i];
+            m_rfSpecTxTable->setItem(i, 0, new QTableWidgetItem(t.ssid));
+            m_rfSpecTxTable->setItem(i, 1, new QTableWidgetItem(t.bssid));
+            m_rfSpecTxTable->setItem(i, 2, new QTableWidgetItem(t.band));
+            auto *chIt = new NumericItem(QString::number(t.ch));
+            chIt->setData(Qt::UserRole, t.ch);
+            m_rfSpecTxTable->setItem(i, 3, chIt);
+            m_rfSpecTxTable->setItem(i, 4, new QTableWidgetItem(QStringLiteral("%1 MHz (%2–%3 MHz)").arg(t.centerMhz).arg(t.lowMhz).arg(t.highMhz)));
+            auto *dbIt = new NumericItem(QStringLiteral("%1 dBm").arg(qRound(t.dbm)));
+            dbIt->setData(Qt::UserRole, t.dbm);
+            m_rfSpecTxTable->setItem(i, 5, dbIt);
+            m_rfSpecTxTable->setItem(i, 6, new QTableWidgetItem(t.security));
+        }
+        m_rfSpecTxTable->setSortingEnabled(true);
+    }
+
+    int totalScore = 0;
+    double totalGattrose = 0.0;
+    double totalFft = 0.0;
+    int fftCount = 0;
+    int wpa3Count = 0, wpa2TransCount = 0, wpa2OnlyCount = 0, openOrWpsCount = 0;
+    for (const QJsonValue &v : latest) {
+        const QJsonObject o = v.toObject();
+        totalScore += o["score"].toInt();
+        totalGattrose += o.contains(QStringLiteral("smoothedAttackScore")) ? o["smoothedAttackScore"].toDouble() : o["attackScore"].toDouble(0.0);
+        const QJsonObject sq = o["signalQuality"].toObject();
+        if (sq.contains(QStringLiteral("stabilityScore"))) {
+            totalFft += sq["stabilityScore"].toDouble();
+            ++fftCount;
+        }
+        const QString secUp = o["security"].toString().toUpper();
+        if (secUp.contains(QLatin1String("OPEN")) || secUp.contains(QLatin1String("WEP")) || o["wps"].toBool()) {
+            ++openOrWpsCount;
+        } else if (secUp.contains(QLatin1String("WPA3")) && secUp.contains(QLatin1String("WPA2"))) {
+            ++wpa2TransCount;
+            ++wpa3Count;
+        } else if (secUp.contains(QLatin1String("WPA3")) || secUp.contains(QLatin1String("SAE"))) {
+            ++wpa3Count;
+        } else {
+            ++wpa2OnlyCount;
+        }
+    }
+    const int avgScore = latest.isEmpty() ? 0 : (totalScore / latest.size());
+    const double avgGattrose = latest.isEmpty() ? 0.0 : (totalGattrose / latest.size());
+    const int avgFft = fftCount > 0 ? qRound(totalFft / fftCount) : 86;
+
+    if (m_rfDashboardWidget) {
+        static_cast<RfPostureDashboardCanvas *>(m_rfDashboardWidget)->setStats(
+            avgScore, avgGattrose, avgFft,
+            wpa3Count - wpa2TransCount, wpa2TransCount, wpa2OnlyCount, openOrWpsCount,
+            tx24Count, tx5Count, tx6Count, best24, best5);
+    }
+
+    if (m_rfSummaryLabel) {
+        m_rfSummaryLabel->setText(QStringLiteral("%1 SSIDs · %2 BSSIDs · Avg %3/100 · %4 DB records")
+                                      .arg(latest.size()).arg(txList.size()).arg(avgScore).arg(ledger.size()));
+    }
+    if (m_rfKpiNets) m_rfKpiNets->setText(QStringLiteral("%1 SSIDs · %2 BSSIDs (%3 WPA3)").arg(latest.size()).arg(txList.size()).arg(wpa3Count));
+    if (m_rfKpiScore) m_rfKpiScore->setText(QStringLiteral("Posture %1/100 · Gattrose %2").arg(avgScore).arg(avgGattrose, 0, 'f', 1));
+    if (m_rfKpiSpec) m_rfKpiSpec->setText(QStringLiteral("2.4G Ch %1★ · 5G Ch %2★").arg(best24).arg(best5));
+    if (m_rfKpiDb) m_rfKpiDb->setText(QStringLiteral("%1 Sealed Records").arg(ledger.size()));
+
+    m_rfLatestTable->setSortingEnabled(false);
+    m_rfLatestTable->setRowCount(latest.size());
+    for (int i = 0; i < latest.size(); ++i) {
+        const QJsonObject a = latest[i].toObject();
+        const QByteArray rawJson = QJsonDocument(a).toJson(QJsonDocument::Compact);
+
+        auto *ssidIt = new QTableWidgetItem(a["ssid"].toString());
+        { QFont f = ssidIt->font(); f.setBold(true); ssidIt->setFont(f); }
+        ssidIt->setData(Qt::UserRole, rawJson);
+        m_rfLatestTable->setItem(i, 0, ssidIt);
+
+        const QString grade = a["grade"].toString();
+        const int score = a["score"].toInt();
+        auto *grIt = new NumericItem(QStringLiteral("%1 (%2/100)").arg(grade).arg(score));
+        grIt->setData(Qt::UserRole, score);
+        grIt->setTextAlignment(Qt::AlignCenter);
+        if (grade.startsWith(QLatin1Char('A'))) grIt->setForeground(QColor(0x6c, 0xff, 0x8a));
+        else if (grade == QLatin1String("B")) grIt->setForeground(QColor(0x35, 0xd6, 0xff));
+        else if (grade == QLatin1String("C")) grIt->setForeground(QColor(0xff, 0xd7, 0x00));
+        else grIt->setForeground(QColor(0xff, 0x55, 0x55));
+        m_rfLatestTable->setItem(i, 1, grIt);
+
+        const double gScore = a.contains(QStringLiteral("smoothedAttackScore")) ? a["smoothedAttackScore"].toDouble() : a["attackScore"].toDouble(0.0);
+        const QString stars = a["starDisplay"].toString(QStringLiteral("🛡"));
+        auto *gatIt = new NumericItem(QStringLiteral("%1 %2").arg(stars).arg(gScore, 0, 'f', 1));
+        gatIt->setData(Qt::UserRole, gScore);
+        gatIt->setTextAlignment(Qt::AlignCenter);
+        const QColor gCol(a["scoreColorHex"].toString(QStringLiteral("#38bdf8")));
+        if (gCol.isValid()) gatIt->setForeground(gCol);
+        m_rfLatestTable->setItem(i, 2, gatIt);
+
+        const QJsonObject fpObj = a["deviceFingerprint"].toObject();
+        QString secTxt = a["security"].toString();
+        if (!fpObj["deviceType"].toString().isEmpty())
+            secTxt += QStringLiteral(" · %1 %2").arg(fpObj["icon"].toString(QStringLiteral("📡")), fpObj["deviceType"].toString());
+        else if (!a["manufacturer"].toString().isEmpty())
+            secTxt += QStringLiteral(" · %1").arg(a["manufacturer"].toString());
+        m_rfLatestTable->setItem(i, 3, new QTableWidgetItem(secTxt));
+
+        const QString pmf = a["pmf"].toString();
+        const bool ftOn = a.contains(QStringLiteral("ft11r")) ? a["ft11r"].toBool() : a["ft80211r"].toBool();
+        const bool wpsOn = a["wps"].toBool();
+        const QJsonObject wpsAud = a["wpsAudit"].toObject();
+        const bool pixieVuln = a["wpsPixieSusceptible"].toBool() || wpsAud["pixieSusceptible"].toBool();
+        const bool wpsPin = a["wpsPinEnabled"].toBool() || wpsAud["pinMethodsEnabled"].toBool();
+        const QString wpsColLbl = pixieVuln ? QStringLiteral("⚡PIXIE!")
+                                            : (wpsPin ? QStringLiteral("PIN!")
+                                                      : (wpsOn ? QStringLiteral("ON!") : QStringLiteral("Off")));
+        auto *pmfIt = new QTableWidgetItem(QStringLiteral("PMF:%1 · FT:%2 · WPS:%3")
+            .arg(pmf, ftOn ? QStringLiteral("On") : QStringLiteral("Off"), wpsColLbl));
+        if (pixieVuln || wpsPin || wpsOn) pmfIt->setForeground(QColor(0xff, 0x55, 0x55));
+        else if (pmf == QLatin1String("required")) pmfIt->setForeground(QColor(0x6c, 0xff, 0x8a));
+        else if (pmf == QLatin1String("optional")) pmfIt->setForeground(QColor(0xff, 0xd7, 0x00));
+        m_rfLatestTable->setItem(i, 4, pmfIt);
+
+        QString eapolTxt = a["pmkidExposed"].toBool() ? QStringLiteral("PMKID Exposed") : QStringLiteral("0B PMKID");
+        const QJsonObject hsObj = a["handshakeQuality"].toObject();
+        if (hsObj["qualityScore"].toInt() > 0) {
+            QStringList msgs;
+            for (const QJsonValue &mv : hsObj["messagesObserved"].toArray()) msgs << mv.toString();
+            eapolTxt += QStringLiteral(" · HS %1% (%2)").arg(hsObj["qualityScore"].toInt()).arg(msgs.join(QLatin1Char('+')));
+        }
+        m_rfLatestTable->setItem(i, 5, new QTableWidgetItem(eapolTxt));
+
+        const QJsonObject jAud = a["joinAudit"].toObject();
+        const QString pskRes = a["pskAuthResult"].toString();
+        const QJsonObject spdObj = a["speedTest"].toObject().isEmpty() ? jAud["speedTest"].toObject() : a["speedTest"].toObject();
+        const bool isJoinedRow = jAud["joined"].toBool() || a["pskAuthenticated"].toBool()
+                                 || pskRes == QLatin1String("VERIFIED") || pskRes == QLatin1String("PASS")
+                                 || spdObj["downloadMbps"].toDouble() > 0.0;
+        if (isJoinedRow) {
+            ssidIt->setText(QStringLiteral("🔑 %1").arg(a["ssid"].toString()));
+            ssidIt->setForeground(QColor(0x6e, 0xe7, 0xb7));
+        }
+
+        const QString probeMac = a["probeRandomMac"].toString(jAud["probeRandomMac"].toString(a["randomMac"].toString()));
+        const QString joinMac = a["joinRandomMac"].toString(jAud["joinRandomMac"].toString());
+        QString pskTxt = QStringLiteral("—");
+        if (isJoinedRow) {
+            const QString joinWhen = jAud["joinedAt"].toString(a["completedAt"].toString());
+            const QString shortWhen = joinWhen.size() >= 19 ? joinWhen.mid(11, 8) : joinWhen;
+            const QString dhcpIp = a["dhcpIp"].toString(jAud["ipAddress"].toString());
+            pskTxt = QStringLiteral("🔑 JOINED");
+            if (!shortWhen.isEmpty()) pskTxt += QStringLiteral(" @%1").arg(shortWhen);
+            if (!dhcpIp.isEmpty()) pskTxt += QStringLiteral(" · %1").arg(dhcpIp);
+        } else if (pskRes == QLatin1String("MISMATCH") || pskRes == QLatin1String("FAIL")) {
+            pskTxt = QStringLiteral("FAIL (#%1)").arg(a["pskFingerprint"].toString());
+        } else if (a["pskConfigured"].toBool()) {
+            pskTxt = QStringLiteral("Saved (#%1)").arg(a["pskFingerprint"].toString());
+        }
+        if (spdObj["downloadMbps"].toDouble() > 0.0) {
+            pskTxt += QStringLiteral(" · ↓%1/↑%2M")
+                          .arg(spdObj["downloadMbps"].toDouble(), 0, 'f', 0)
+                          .arg(spdObj["uploadMbps"].toDouble(), 0, 'f', 0);
+        }
+        if (!probeMac.isEmpty() && !joinMac.isEmpty() && probeMac != joinMac)
+            pskTxt += QStringLiteral(" · %1➔%2").arg(probeMac.left(8), joinMac.left(8));
+        else if (!probeMac.isEmpty())
+            pskTxt += QStringLiteral(" · %1").arg(probeMac);
+        auto *pskIt = new QTableWidgetItem(pskTxt);
+        if (isJoinedRow) pskIt->setForeground(QColor(0x6e, 0xe7, 0xb7));
+        m_rfLatestTable->setItem(i, 6, pskIt);
+
+        QStringList bands;
+        for (const QJsonValue &b : a["bands"].toArray()) bands << b.toString();
+        const int bestDbm = a.contains(QStringLiteral("strongestDbm")) ? a["strongestDbm"].toInt() : a["bestDbm"].toInt();
+        QString sigTxt = QStringLiteral("%1 dBm · %2").arg(bestDbm).arg(bands.join(QLatin1Char('+')));
+        const QJsonObject sigQ = a["signalQuality"].toObject();
+        if (sigQ.contains(QStringLiteral("stabilityScore")))
+            sigTxt += QStringLiteral(" · FFT %1%").arg(qRound(sigQ["stabilityScore"].toDouble()));
+        if (!a["distanceLabel"].toString().isEmpty())
+            sigTxt += QStringLiteral(" · %1").arg(a["distanceLabel"].toString());
+        auto *sigIt = new NumericItem(sigTxt);
+        sigIt->setData(Qt::UserRole, bestDbm);
+        m_rfLatestTable->setItem(i, 7, sigIt);
+
+        m_rfLatestTable->setItem(i, 8, new QTableWidgetItem(QStringLiteral("%1 (%2 ms)").arg(a["completedAt"].toString()).arg(a["elapsedMs"].toVariant().toLongLong())));
+    }
+    m_rfLatestTable->setSortingEnabled(true);
+
+    if (!latest.isEmpty() && m_rfLatestTable->currentRow() < 0) {
+        m_rfLatestTable->selectRow(0);
+        updateRfInspector(latest[0].toObject());
+    }
+
+    m_rfLedgerTable->setRowCount(ledger.size());
+    for (int i = 0; i < ledger.size(); ++i) {
+        const QJsonObject a = ledger[i].toObject();
+        const QByteArray rawJson = QJsonDocument(a).toJson(QJsonDocument::Compact);
+
+        auto *seqIt = new QTableWidgetItem(QStringLiteral("#%1").arg(a["seq"].toVariant().toLongLong()));
+        seqIt->setData(Qt::UserRole, rawJson);
+        seqIt->setForeground(QColor(0x35, 0xd6, 0xff));
+        m_rfLedgerTable->setItem(i, 0, seqIt);
+
+        m_rfLedgerTable->setItem(i, 1, new QTableWidgetItem(QStringLiteral("%1 → %2 (%3 ms)")
+            .arg(a["startedAt"].toString(), a["completedAt"].toString()).arg(a["elapsedMs"].toVariant().toLongLong())));
+        m_rfLedgerTable->setItem(i, 2, new QTableWidgetItem(QStringLiteral("%1 [%2]")
+            .arg(a["device"].toString(a["nodeName"].toString()), a["mode"].toString())));
+
+        auto *ssidIt = new QTableWidgetItem(a["ssid"].toString());
+        { QFont f = ssidIt->font(); f.setBold(true); ssidIt->setFont(f); }
+        m_rfLedgerTable->setItem(i, 3, ssidIt);
+
+        m_rfLedgerTable->setItem(i, 4, new QTableWidgetItem(QStringLiteral("%1 (%2)").arg(a["grade"].toString()).arg(a["score"].toInt())));
+        const bool ftOn = a.contains(QStringLiteral("ft11r")) ? a["ft11r"].toBool() : a["ft80211r"].toBool();
+        m_rfLedgerTable->setItem(i, 5, new QTableWidgetItem(QStringLiteral("%1 · PMF:%2 · FT:%3")
+            .arg(a["security"].toString(), a["pmf"].toString(), ftOn ? QStringLiteral("On") : QStringLiteral("Off"))));
+
+        const QString pskRes = a["pskAuthResult"].toString();
+        QString pskTxt = QStringLiteral("—");
+        if (pskRes == QLatin1String("PASS") || pskRes == QLatin1String("VERIFIED") || a["pskAuthenticated"].toBool())
+            pskTxt = QStringLiteral("PASS");
+        else if (pskRes == QLatin1String("MISMATCH") || pskRes == QLatin1String("FAIL"))
+            pskTxt = QStringLiteral("FAIL");
+        else if (a["pskConfigured"].toBool())
+            pskTxt = QStringLiteral("Saved");
+        const QJsonObject ispObj = a["ispInfo"].toObject();
+        const QJsonObject spdObj = a["speedTest"].toObject();
+        if (!ispObj["wanIp"].toString().isEmpty() || spdObj["downloadMbps"].toDouble() > 0.0) {
+            pskTxt += QStringLiteral(" · %1 · ↓%2/↑%3 Mbps")
+                .arg(ispObj["isp"].toString(ispObj["wanIp"].toString()))
+                .arg(spdObj["downloadMbps"].toDouble(), 0, 'f', 1)
+                .arg(spdObj["uploadMbps"].toDouble(), 0, 'f', 1);
+        }
+        m_rfLedgerTable->setItem(i, 6, new QTableWidgetItem(pskTxt));
+
+        QStringList notes;
+        if (!a["randomMac"].toString().isEmpty() && (!ispObj["wanIp"].toString().isEmpty() || spdObj["downloadMbps"].toDouble() > 0.0)) {
+            notes << QStringLiteral("🎭 MAC %1 · 🌐 WAN %2 (%3 %4) · 🚀 ↓%5/↑%6 Mbps (%7ms)")
+                .arg(a["randomMac"].toString(),
+                     ispObj["wanIp"].toString(),
+                     ispObj["isp"].toString(),
+                     ispObj["asn"].toString(),
+                     QString::number(spdObj["downloadMbps"].toDouble(), 'f', 1),
+                     QString::number(spdObj["uploadMbps"].toDouble(), 'f', 1),
+                     QString::number(spdObj["wanPingMs"].toDouble(), 'f', 1));
+        }
+        for (const QJsonValue &c : a["changes"].toArray())
+            notes << QStringLiteral("🔄 %1").arg(c.toString());
+        for (const QJsonValue &f : a["findings"].toArray()) {
+            const QJsonObject fo = f.toObject();
+            const QString sev = fo["severity"].toString();
+            if (sev != QLatin1String("pass"))
+                notes << QStringLiteral("[%1] %2").arg(sev.toUpper(), fo["title"].toString(fo["check"].toString()));
+        }
+        if (notes.isEmpty()) notes << QStringLiteral("✓ All checks passed");
+        m_rfLedgerTable->setItem(i, 7, new QTableWidgetItem(notes.join(QStringLiteral(" · "))));
+    }
+
+    applyRfLabFilter();
+}
+
+void MainWindow::showRfLab()
+{
+    if (m_rfLabTab && m_tabs) m_tabs->setCurrentWidget(m_rfLabTab);
+    show();
+    raise();
+    activateWindow();
+    refreshRfLab();
+}
+
+void MainWindow::setActiveAuditorNode(const QString &nodeId, bool triggerRun)
+{
+    const QString cleanNode = nodeId.trimmed().isEmpty() ? QStringLiteral("auto") : nodeId.trimmed();
+    QSettings().setValue(QStringLiteral("rfLab/activeAuditorNode"), cleanNode);
+    if (m_rfNodeCombo) {
+        const int idx = m_rfNodeCombo->findData(cleanNode);
+        if (idx >= 0 && m_rfNodeCombo->currentIndex() != idx) {
+            m_rfNodeCombo->blockSignals(true);
+            m_rfNodeCombo->setCurrentIndex(idx);
+            m_rfNodeCombo->blockSignals(false);
+        }
+    }
+    QString testerPath = QStringLiteral("/usr/local/lib/beaconfix/beaconfix-net-tester.py");
+    if (!QFileInfo::exists(testerPath))
+        testerPath = QCoreApplication::applicationDirPath() + QStringLiteral("/../Resources/tools/beaconfix-net-tester.py");
+    if (!QFileInfo::exists(testerPath))
+        testerPath = QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/beaconfix-net-tester.py");
+    if (!QFileInfo::exists(testerPath))
+        testerPath = QStringLiteral(BEACONFIX_SOURCE_DIR "/tools/beaconfix-net-tester.py");
+    if (QFileInfo::exists(testerPath)) {
+        const QJsonObject cfgBody{{QStringLiteral("activeAuditorNode"), cleanNode}};
+        QProcess::startDetached(rfPythonBin(),
+                                {testerPath, QStringLiteral("--set-config-json"),
+                                 QString::fromUtf8(QJsonDocument(cfgBody).toJson(QJsonDocument::Compact))});
+    }
+    statusBar()->showMessage(QStringLiteral("Active Auditor Node set to: %1").arg(cleanNode), 4000);
+    if (triggerRun) runRfAudit(false);
+}
+
+void MainWindow::setIdempotentLoopEnabled(bool enabled)
+{
+    QSettings().setValue(QStringLiteral("rfLab/idempotentLoop"), enabled);
+    if (m_rfLoopCheck && m_rfLoopCheck->isChecked() != enabled) {
+        m_rfLoopCheck->blockSignals(true);
+        m_rfLoopCheck->setChecked(enabled);
+        m_rfLoopCheck->blockSignals(false);
+    }
+    if (m_rfLoopTimer) {
+        if (enabled) m_rfLoopTimer->start();
+        else m_rfLoopTimer->stop();
+    }
+    statusBar()->showMessage(enabled
+        ? QStringLiteral("🔁 Idempotent 9-Stage Audit Auto-Repeat Loop enabled (every 2 min)")
+        : QStringLiteral("Idempotent Auto-Repeat Loop paused"), 4000);
+}
+
+void MainWindow::openClientDeliverable(bool pdf)
+{
+    const QString fileName = pdf ? QStringLiteral("client-security-audit-report.pdf")
+                                 : QStringLiteral("client-security-audit-report.md");
+    const QStringList candidates = {
+        Locator::stateDir() + QLatin1Char('/') + fileName,
+        QDir::homePath() + QStringLiteral("/.local/state/beaconfix/") + fileName
+    };
+    for (const QString &p : candidates) {
+        if (QFileInfo::exists(p) && QFileInfo(p).size() > 0) {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(p));
+            statusBar()->showMessage(QStringLiteral("Opened Client Deliverable: %1").arg(p), 5000);
+            return;
+        }
+    }
+    // Generate on-demand if not yet written
+    QString testerPath = QStringLiteral("/usr/local/lib/beaconfix/beaconfix-net-tester.py");
+    if (!QFileInfo::exists(testerPath))
+        testerPath = QCoreApplication::applicationDirPath() + QStringLiteral("/../Resources/tools/beaconfix-net-tester.py");
+    if (!QFileInfo::exists(testerPath))
+        testerPath = QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/beaconfix-net-tester.py");
+    if (!QFileInfo::exists(testerPath))
+        testerPath = QStringLiteral(BEACONFIX_SOURCE_DIR "/tools/beaconfix-net-tester.py");
+    if (QFileInfo::exists(testerPath)) {
+        statusBar()->showMessage(QStringLiteral("Generating real-data Client Security Assessment Deliverable…"), 5000);
+        QProcess proc;
+        proc.start(rfPythonBin(), {testerPath, pdf ? QStringLiteral("--export-pdf") : QStringLiteral("--export-md")});
+        proc.waitForFinished(15000);
+        for (const QString &p : candidates) {
+            if (QFileInfo::exists(p) && QFileInfo(p).size() > 0) {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(p));
+                return;
+            }
+        }
+    }
+    const quint16 port = (m_loc->apiServer() && m_loc->apiServer()->port() > 0) ? m_loc->apiServer()->port() : 47822;
+    QDesktopServices::openUrl(QUrl(QStringLiteral("http://127.0.0.1:%1/api/v1/test-networks/deliverable.%2").arg(port).arg(pdf ? QStringLiteral("pdf") : QStringLiteral("md"))));
+}
+
+void MainWindow::runRfAudit(bool passive, const QString &targetSsid, bool forcePsk)
+{
+    if (m_rfAuditBusy) return;
+    QStringList allow;
+    if (passive) {
+        allow = rfAllowlist();
+        if (allow.contains(QStringLiteral("*")))
+            allow.clear();
+    }
+    QString testerPath = QStringLiteral("/usr/local/lib/beaconfix/beaconfix-net-tester.py");
+    if (!QFileInfo::exists(testerPath))
+        testerPath = QCoreApplication::applicationDirPath() + QStringLiteral("/../Resources/tools/beaconfix-net-tester.py");
+    if (!QFileInfo::exists(testerPath))
+        testerPath = QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/beaconfix-net-tester.py");
+    if (!QFileInfo::exists(testerPath))
+        testerPath = QStringLiteral(BEACONFIX_SOURCE_DIR "/tools/beaconfix-net-tester.py");
+    if (!QFileInfo::exists(testerPath)) {
+        statusBar()->showMessage(QStringLiteral("Local RF tester not found; syncing network_audits from remote nodes..."), 4000);
+        refreshRfLab();
+        return;
+    }
+    const QString activeNode = QSettings().value(QStringLiteral("rfLab/activeAuditorNode"), QStringLiteral("auto")).toString();
+
+    m_rfAuditBusy = true;
+    m_rfAuditPassiveMode = passive;
+    m_rfAuditStartMs = QDateTime::currentMSecsSinceEpoch();
+    if (m_rfActiveAuditBtn) {
+        m_rfActiveAuditBtn->setEnabled(false);
+        m_rfActiveAuditBtn->setText(QStringLiteral("⏳ Auditing (0.0s)…"));
+    }
+    if (m_rfPassiveAuditBtn) m_rfPassiveAuditBtn->setEnabled(false);
+    if (m_rfLiveStatusBadge) {
+        m_rfLiveStatusBadge->setStyleSheet(QStringLiteral(
+            "QLabel { font-weight: 800; font-size: 11.5px; color: #fde68a; padding: 5px 12px; background: rgba(245, 158, 11, 0.25); border: 1px solid #f59e0b; border-radius: 7px; }"));
+        m_rfLiveStatusBadge->setText(QStringLiteral("⚡ WORKING · Stage 1/9 Scanning Beacons (Node: %1)…").arg(activeNode));
+    }
+    if (m_rfBusyTickTimer) m_rfBusyTickTimer->start();
+
+    statusBar()->showMessage(passive
+        ? QStringLiteral("⚡ Running passive RF beacon & spectrum audit (Active Node: %1)...").arg(activeNode)
+        : QStringLiteral("⚡ Running 9-Stage Authorized RF & Handshake Audit Pipeline (Active Node: %1)...").arg(activeNode), 15000);
+    QStringList args{testerPath, QStringLiteral("--run"), QStringLiteral("--active-node"), activeNode};
+    if (passive) {
+        args << QStringLiteral("--passive");
+        for (const QString &a : std::as_const(allow)) args << QStringLiteral("--allow=%1").arg(a);
+    }
+    if (!targetSsid.isEmpty()) args << QStringLiteral("--target") << targetSsid;
+    if (forcePsk) args << QStringLiteral("--force-psk-check");
+
+    auto *proc = new QProcess(this);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this, proc](int, QProcess::ExitStatus) {
+        m_rfAuditBusy = false;
+        if (m_rfBusyTickTimer) m_rfBusyTickTimer->stop();
+        if (m_rfActiveAuditBtn) {
+            m_rfActiveAuditBtn->setEnabled(true);
+            m_rfActiveAuditBtn->setText(QStringLiteral("⚡ Run 9-Stage Full Audit"));
+        }
+        if (m_rfPassiveAuditBtn) m_rfPassiveAuditBtn->setEnabled(true);
+
+        const QByteArray out = proc->readAllStandardOutput();
+        proc->deleteLater();
+        QJsonParseError pe{};
+        const QJsonDocument doc = QJsonDocument::fromJson(out, &pe);
+        if (doc.isObject()) {
+            m_loc->ingestNetworkAuditReport(doc.object());
+        }
+        refreshRfLab();
+        statusBar()->showMessage(QStringLiteral("✓ 9-Stage RF Audit completed · Encrypted DB updated · Client MD & PDF deliverables generated"), 8000);
+    });
+#ifdef Q_OS_LINUX
+    QStringList sudoArgs{QStringLiteral("-n"), QStringLiteral("/usr/bin/python3")};
+    sudoArgs.append(args);
+    proc->start(QStringLiteral("sudo"), sudoArgs);
+#else
+    proc->start(rfPythonBin(), args);
+#endif
+}

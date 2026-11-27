@@ -41,6 +41,11 @@ private:
 public:
     void showIdentity();
     void showEmergency();
+    void showRfLab();
+    void setActiveAuditorNode(const QString &nodeId, bool triggerRun = false);
+    void setIdempotentLoopEnabled(bool enabled);
+    void openClientDeliverable(bool pdf);
+    void runRfAudit(bool passive = false, const QString &targetSsid = QString(), bool forcePsk = false);
     void showPlateEvent(const QString &uid);   // a notification's Details ("" = the Sightings tab)
     void selectTab(const QString &label);   // by its visible name, case-insensitive (docs snapshots)
     void showLink();                          // the "Link a device" dialog (QR + mDNS requests), raised if open
@@ -52,6 +57,7 @@ private:
     BeaconView *m_map;
     QPointer<class LinkDialog> m_linkDialog;
     QLabel *m_place, *m_coords, *m_meta, *m_status, *m_chip;
+    QWidget *m_fixGraphic = nullptr;
     QPushButton *m_refresh;
     QTableWidget *m_aps, *m_history, *m_pois;
     QLineEdit *m_poiFilter;
@@ -72,12 +78,48 @@ private:
     QWidget *m_devicesTab = nullptr;
     // Nodes (Mesh Network & Hardware Nodes)
     QWidget *m_nodesTab = nullptr;
+    QWidget *m_nodesTopologyWidget = nullptr;
     QTableWidget *m_nodesTable = nullptr;
     QLabel *m_nodesStatusBanner = nullptr;
     QLabel *m_nodesSummaryLabel = nullptr;
     QPlainTextEdit *m_nodesEventLog = nullptr;
     QWidget *buildNodes();
     void refreshNodes();
+    // RF Lab & Network Audits (Encrypted MapDb network_audits + active/passive tester)
+    QWidget *m_rfLabTab = nullptr;
+    QWidget *m_rfDashboardWidget = nullptr;
+    QWidget *m_rfInspectorGauge = nullptr;
+    QWidget *m_rfSpectrumWidget = nullptr;
+    QLabel *m_rfSpectrumHeader = nullptr;
+    QLabel *m_rfWorkflowLabel = nullptr;
+    QLabel *m_rfLiveStatusBadge = nullptr;
+    QPushButton *m_rfActiveAuditBtn = nullptr;
+    QPushButton *m_rfPassiveAuditBtn = nullptr;
+    QTableWidget *m_rfPipelineTable = nullptr;
+    QPlainTextEdit *m_rfDeliverablePreview = nullptr;
+    class QTimer *m_rfBusyTickTimer = nullptr;
+    qint64 m_rfAuditStartMs = 0;
+    bool m_rfAuditBusy = false;
+    bool m_rfAuditPassiveMode = false;
+    class QComboBox *m_rfNodeCombo = nullptr;
+    QCheckBox *m_rfLoopCheck = nullptr;
+    class QTimer *m_rfLoopTimer = nullptr;
+    QTableWidget *m_rfLatestTable = nullptr;
+    QTableWidget *m_rfLedgerTable = nullptr;
+    QTableWidget *m_rfSpecTxTable = nullptr;
+    QLineEdit *m_rfFilterEdit = nullptr;
+    class QComboBox *m_rfFilterCombo = nullptr;
+    QLabel *m_rfSummaryLabel = nullptr;
+    QLabel *m_rfKpiNets = nullptr;
+    QLabel *m_rfKpiScore = nullptr;
+    QLabel *m_rfKpiSpec = nullptr;
+    QLabel *m_rfKpiDb = nullptr;
+    QLabel *m_rfInspector = nullptr;
+    QLabel *m_rfAlertBanner = nullptr;
+    QWidget *buildRfLab();
+    void refreshRfLab();
+    void applyRfLabFilter();
+    void updateRfInspector(const QJsonObject &a);
     // System (OS integration)
     QCheckBox *m_osTz, *m_osGeo, *m_osNight, *m_osLocale; QLabel *m_osStatus;
     // Identity

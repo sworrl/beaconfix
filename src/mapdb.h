@@ -25,7 +25,7 @@
 //
 // Encryption at rest. This box has no SQLCipher, so the database is encrypted by
 // BeaconFix itself: the file at ~/.local/state/beaconfix/beaconfix.db is an
-// AES-256-GCM blob (OpenSSL EVP; header "BFDB\1", 12-byte nonce, ciphertext, 16-byte
+// ChaCha20-Poly1305 blob (OpenSSL EVP; header "BFDB\2", 12-byte nonce, ciphertext, 16-byte
 // tag). While the tray runs, the plaintext copy lives in the private, tmpfs-backed
 // runtime directory ($XDG_RUNTIME_DIR/beaconfix/live.db, mode 0600) and is
 // re-encrypted back to the blob a few seconds after every change and on exit.
@@ -152,6 +152,13 @@ public:
     // ESP32 node detections a phone pushed (/db/sync nodeDetections); -1 when the db isn't writable. Rows already here count.
     int ingestNodeDetections(const QJsonArray &rows, const QString &device);
     QJsonArray nodeDetections(qint64 sinceMs, int limit, const QString &node = QString(), const QString &kind = QString()) const;   // newest first
+    // Automated Test-Network & Clean-Room RF Security Audits (synced across all nodes via /db/changes & /db/sync)
+    int ingestNetworkAuditReport(const QJsonObject &report, const QString &device, bool forceRecord = false, QJsonArray *alertsOut = nullptr);
+    int ingestNetworkAudits(const QJsonArray &rows, const QString &device, QJsonArray *alertsOut = nullptr);
+    QJsonArray networkAudits(qint64 sinceMs = 0, int limit = 200, const QString &ssid = QString()) const;
+    QJsonArray latestNetworkAuditsBySsid() const;
+    // Previously recorded audits whose configured PSK fingerprint matches (lookup only, never probes)
+    QJsonArray networkAuditsByPskFingerprint(const QString &fingerprint, int limit = 50) const;
     QJsonObject plateEventCounts() const;
     QJsonArray plateEventMedia(const QString &eventUid, const QString &cameraId, bool includeLocal = true) const;   // metadata; includeLocal = webcam stills too (never served onward)
     struct MediaRow {

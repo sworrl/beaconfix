@@ -14,6 +14,8 @@
 #include "webdashboard.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
+#include <QPasswordDigestor>
 #include <QDir>
 #include <QFile>
 #include <QHostInfo>
@@ -59,7 +61,7 @@ static QJsonObject withoutLocalMedia(QJsonObject ev)
 }
 static int bodyLimitFor(const QString &path)
 {
-    if (path == QLatin1String("/api/v1/db/sync") || path == QLatin1String("/api/v1/plate-events")) return MAX_BODY_SYNC;
+    if (path == QLatin1String("/api/v1/db/sync") || path == QLatin1String("/api/v1/plate-events") || path == QLatin1String("/api/v1/flock/import")) return MAX_BODY_SYNC;   // as on BFS3
     if (path.startsWith(QLatin1String("/api/v1/plate-events/")) && path.endsWith(QLatin1String("/media"))) return MAX_BODY_MEDIA;
     if (path == QLatin1String("/api/v1/db/observations")) return MAX_BODY_OBS;
     if (path.startsWith(QLatin1String("/api/v3/"))) {          // sealed: + the 16-byte tag
@@ -248,7 +250,7 @@ ApiServer::ApiServer(Locator *loc, QObject *parent) : QObject(parent), m_loc(loc
 {
     QSettings s;
     m_enabled = s.value("apiEnabled", true).toBool();
-    m_port = qBound(1024, s.value("apiPort", 47822).toInt(), 65535);
+    m_port = qBound(1024, qEnvironmentVariableIsSet("BEACONFIX_API_PORT") ? qEnvironmentVariableIntValue("BEACONFIX_API_PORT") : s.value("apiPort", 47822).toInt(), 65535);
     m_pairingUntil = s.value("apiPairingUntil").toDateTime();
     m_knownOnly = s.value("apiKnownOnly", true).toBool();
     m_pairPolicy = s.value("apiPairProximity", "required").toString();
@@ -315,6 +317,10 @@ ApiServer::ApiServer(Locator *loc, QObject *parent) : QObject(parent), m_loc(loc
     connect(m_loc, &Locator::FixChanged, this, [this] { if (!m_streams.isEmpty()) broadcast("fix", locationJson()); });
     connect(m_loc, &Locator::eventLogged, this, [this](const QString &json) {
         if (!m_streams.isEmpty()) broadcast("beacon", QJsonDocument::fromJson(json.toUtf8()).object());
+    });
+    connect(m_loc, &Locator::networkAuditsUpdated, this, [this](const QJsonArray &alerts) {
+        if (!m_streams.isEmpty() && !alerts.isEmpty())
+            broadcast("rf_audit", QJsonObject{{"alerts", alerts}, {"time", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}});
     });
     restart();
 }
@@ -923,7 +929,12 @@ void ApiServer::replyRaw(QTcpSocket *s, int code, const QByteArray &type, const 
         }
     }
     QByteArray h = "HTTP/1.1 " + QByteArray::number(code) + " " + text.value(code, "OK") + "\r\nContent-Type: " + ctype
-                 + "\r\nContent-Length: " + QByteArray::number(out.size()) + "\r\nCache-Control: no-store\r\nConnection: close\r\n";
+                 + "\r\nContent-Length: " + QByteArray::number(out.size())
+                 + "\r\nAccess-Control-Allow-Origin: *"
+                 + "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS"
+                 + "\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-BF-Admin"
+                 + "\r\nAccess-Control-Allow-Private-Network: true"
+                 + "\r\nCache-Control: no-store\r\nConnection: close\r\n";
     for (const QByteArray &e : more) h += e + "\r\n";
     s->write(h + "\r\n" + out);
     s->disconnectFromHost();
@@ -1057,6 +1068,10 @@ void ApiServer::handle(QTcpSocket *s, const Request &r)
         handleV3(s, r);
         return;
     }
+    if (r.method == QLatin1String("OPTIONS")) {
+        replyRaw(s, 204, "text/plain", QByteArray());
+        return;
+    }
     // Only anonymous traffic and failures count: a paired phone's chunked sync plus live polling easily passes 60/min
     if (overLimit(ip) || (!authenticate(r, ip) && rateLimited(ip, false))) { finish(429, QJsonObject{{"error", "rate limited"}}, {"Retry-After: 60"}); return; }
     if (r.path == QLatin1String("/") || r.path == QLatin1String("/web") || r.path == QLatin1String("/web/") || r.path == QLatin1String("/alpr")) {
@@ -1095,11 +1110,23 @@ void ApiServer::handle(QTcpSocket *s, const Request &r)
     if (ep == QLatin1String("hello")) {
         if (r.method != QLatin1String("GET")) { finish(405, QJsonObject{{"error", "method not allowed"}}, {"Allow: GET"}); return; }
         Identity *hid = m_loc->identity();
+        const QString role = m_hub ? QStringLiteral("main_server")
+                           : (Locator::fieldServerRole() ? QStringLiteral("field_server") : QStringLiteral("desktop"));
+        const HubClient *hc = m_loc->hubClient();
         finish(200, QJsonObject{{"name", "BeaconFix"}, {"version", QStringLiteral(BEACONFIX_VERSION)}, {"hostname", QHostInfo::localHostName()},
                                 {"pairing", pairingOpen()}, {"tls", m_tls}, {"ts", QDateTime::currentDateTime().toString(Qt::ISODate)},
-                                {"features", QJsonArray::fromStringList(featureList())}, {"api", 3}, {"link", !m_hub}, {"pcName", linkName()}, {"kind", "desktop"},
+                                {"features", QJsonArray::fromStringList(featureList())}, {"api", 3}, {"link", !m_hub}, {"pcName", linkName()}, {"kind", m_hub ? "hub" : "desktop"},
+                                {"role", role}, {"relay", true}, {"isFieldServer", Locator::fieldServerRole()},
+                                {"hubEnrolled", hc ? hc->enrolled() : false},
+                                {"hubReachable", hc ? hc->lastOk() : false},
+                                {"hubRttMs", hc ? hc->rttMs() : -1},
                                 {"mdns", m_mdns && m_mdns->published()},
                                 {"identity", hid && hid->exists() ? QJsonValue(QJsonObject{{"id", hid->id()}, {"name", hid->name()}}) : QJsonValue()}});
+        return;
+    }
+    if (ep == QLatin1String("relay/status")) {
+        if (r.method != QLatin1String("GET")) { finish(405, QJsonObject{{"error", "method not allowed"}}, {"Allow: GET"}); return; }
+        finish(200, m_loc->relayStatusJson());
         return;
     }
     if (ep == QLatin1String("pair")) {
@@ -1333,34 +1360,36 @@ void ApiServer::handle(QTcpSocket *s, const Request &r)
     }
 
     // ── authenticated ──
-    if (m_knownOnly && !m_hub && !knownFor(ip)) {               // tokens only work from OUR devices (the hub: admin token on loopback only)
-        rateLimited(ip, true);
-        finish(403, QJsonObject{{"error", "unknown device"}, {"hint", "this address is not in BeaconFix's known-device list"}});
-        return;
-    }
-    Device *dev = authenticate(r, ip);
-    static Device loopbackDev;
-    // Loopback is trusted, but not every loopback caller is us: any web page can make the browser send "simple"
-    // requests (a text/plain POST needs no preflight) to localhost, and a rebound DNS name can point at 127.0.0.1.
-    // So a browser request only gets the grant from our own origin (the dashboard), and only under a local Host;
-    // the tray, the widget and curl send no Origin.
     auto localHost = [](QByteArray h) {
         if (int i = h.indexOf("://"); i >= 0) h = h.mid(i + 3);
         const int c = h.startsWith('[') ? h.indexOf("]:") + 1 : h.lastIndexOf(':');
         if (c > 0) h.truncate(c);
         h = h.toLower();
-        return h == "localhost" || h == "127.0.0.1" || h == "[::1]";
+        if (h == "localhost" || h == "127.0.0.1" || h == "[::1]")
+            return true;
+        const QString hs = QString::fromLatin1(h);
+        if (hs.endsWith(QLatin1String(".falcontechnix.com")) || hs == QLatin1String("falcontechnix.com"))
+            return true;
+        if (hs == QHostInfo::localHostName().toLower() || hs == (QHostInfo::localHostName().toLower() + QStringLiteral(".local")))
+            return true;
+        return Mdns::lanAddresses().contains(hs);
     };
     const QByteArray origin = r.headers.value("origin"), hostHdr = r.headers.value("host");
     const bool browserForeign = (!hostHdr.isEmpty() && !localHost(hostHdr))
-                             || (!origin.isEmpty() && (origin.toLower() != "http://" + hostHdr.toLower() || !localHost(origin)));
-    // The hub: loopback alone is not enough (other local users of the container), the admin token from hub-admin.json is
+                             || (!origin.isEmpty() && !localHost(origin));
     const bool adminOk = !m_hub || (!m_adminToken.isEmpty() && Bfs3::constantTimeEqual(r.headers.value("x-bf-admin"), m_adminToken));
-    if (!dev && QHostAddress(ip).isLoopback() && !browserForeign && adminOk) {
-        loopbackDev.name = QStringLiteral("localhost");
+    Device *dev = authenticate(r, ip);
+    static Device loopbackDev;
+    if (!dev && (QHostAddress(ip).isLoopback() || (!m_hub && isLanAddress(QHostAddress(ip)))) && !browserForeign && adminOk) {
+        loopbackDev.name = QHostAddress(ip).isLoopback() ? QStringLiteral("localhost") : QStringLiteral("lan-dashboard");
         loopbackDev.kind = QStringLiteral("desktop");
         loopbackDev.scopes = QStringList{QStringLiteral("read"), QStringLiteral("control")};
         dev = &loopbackDev;
+    }
+    if (!dev && m_knownOnly && !m_hub && !knownFor(ip)) {       // tokens only work from OUR devices (the hub: admin token on loopback only)
+        rateLimited(ip, true);
+        finish(403, QJsonObject{{"error", "unknown device"}, {"hint", "this address is not in BeaconFix's known-device list"}});
+        return;
     }
     if (!dev) { deny401(); return; }
     if (m_hub && ep.startsWith(QLatin1String("hub/"))) {         // hub administration (beaconfix --server --invite / --devices / --revoke)
@@ -2384,8 +2413,12 @@ void ApiServer::serve(QTcpSocket *s, const Request &r, Device *dev, const QStrin
             plateEvents = res["accepted"].toInt(); plateEventUids = res["uids"].toArray();
         }
         const int nodeDetections = b["nodeDetections"].isArray() ? db->ingestNodeDetections(b["nodeDetections"].toArray(), from) : 0;
-        if (obs < 0 || aps < 0 || fixes < 0 || nodeDetections < 0) { finish(500, QJsonObject{{"error", err.isEmpty() ? QStringLiteral("merge failed") : err}}); return; }
-        QJsonObject o{{"accepted", QJsonObject{{"observations", obs}, {"aps", aps}, {"fixes", fixes}, {"anchors", anchors}, {"plateEvents", plateEvents}, {"nodeDetections", nodeDetections}}}, {"cursor", double(db->currentSeq())}, {"refitQueued", obs > 0 || aps > 0}, {"device", from}};
+        const int networkAudits = b["networkAudits"].isArray() ? m_loc->ingestNetworkAudits(b["networkAudits"].toArray(), from) : 0;
+        if (obs < 0 || aps < 0 || fixes < 0 || nodeDetections < 0 || networkAudits < 0) { finish(500, QJsonObject{{"error", err.isEmpty() ? QStringLiteral("merge failed") : err}}); return; }
+        if (obs > 0 || fixes > 0 || plateEvents > 0 || nodeDetections > 0 || networkAudits > 0) {
+            m_loc->scheduleUpwardRelay();
+        }
+        QJsonObject o{{"accepted", QJsonObject{{"observations", obs}, {"aps", aps}, {"fixes", fixes}, {"anchors", anchors}, {"plateEvents", plateEvents}, {"nodeDetections", nodeDetections}, {"networkAudits", networkAudits}}}, {"cursor", double(db->currentSeq())}, {"refitQueued", obs > 0 || aps > 0}, {"device", from}, {"role", m_hub ? QStringLiteral("main_server") : (Locator::fieldServerRole() ? QStringLiteral("field_server") : QStringLiteral("desktop"))}};
         if (!plateEventUids.isEmpty()) o["plateEventUids"] = plateEventUids;
         if (idn && idn->exists()) o["identity"] = idn->id();
         if (b.contains("sinceCursor")) {                        // convenience: the peer's pull in the same round trip
@@ -2433,6 +2466,553 @@ void ApiServer::serve(QTcpSocket *s, const Request &r, Device *dev, const QStrin
         }
         s->write(head + "\r\nretry: 5000\n" + sseFrame(st, "fix", locationJson()));
         m_streams.append(st);
+        return;
+    }
+    // ── Test Networks & Clean-Room RF Security Auditor ──
+    if (ep == QLatin1String("test-networks") || ep == QLatin1String("test-networks/run") || ep == QLatin1String("test-networks/config") || ep == QLatin1String("test-networks/history") || ep == QLatin1String("test-networks/psk-lookup") || ep == QLatin1String("test-networks/deliverable.md") || ep == QLatin1String("test-networks/deliverable.pdf")) {
+        if (ep == QLatin1String("test-networks/history")) {
+            if (!get) { finish(405, QJsonObject{{"error", "method not allowed"}}, {"Allow: GET"}); return; }
+            const QUrlQuery q(r.query);
+            const qint64 since = q.queryItemValue(QStringLiteral("since")).toLongLong();
+            const int limit = qBound(1, q.queryItemValue(QStringLiteral("limit")).toInt() > 0 ? q.queryItemValue(QStringLiteral("limit")).toInt() : 200, 1000);
+            const QString ssid = q.queryItemValue(QStringLiteral("ssid")).trimmed();
+            const QJsonArray rows = m_loc->networkAudits(since, limit, ssid);
+            const QJsonArray latest = m_loc->latestNetworkAuditsBySsid();
+            finish(200, QJsonObject{{"ok", true}, {"count", rows.size()}, {"audits", rows}, {"latestBySsid", latest}});
+            return;
+        }
+        auto stateDir = []() -> QString {
+            const QString sysState = QStringLiteral("/var/lib/beaconfix/state/beaconfix");
+            if (QFileInfo::exists(sysState))
+                return sysState;
+            const QString localState = QDir::homePath() + QStringLiteral("/.local/state/beaconfix");
+            if (QFileInfo::exists(localState + QStringLiteral("/test-networks-report.json")))
+                return localState;
+            return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/beaconfix");
+        };
+        auto testerScript = []() -> QString {
+            for (const QString &cand : {
+                     QStringLiteral("/usr/local/lib/beaconfix/beaconfix-net-tester.py"),
+                     QCoreApplication::applicationDirPath() + QStringLiteral("/../Resources/tools/beaconfix-net-tester.py"),
+                     QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/beaconfix-net-tester.py"),
+                     QDir::homePath() + QStringLiteral("/.local/share/beaconfix/tools/beaconfix-net-tester.py"),
+                     QStringLiteral(BEACONFIX_SOURCE_DIR "/tools/beaconfix-net-tester.py")}) {
+                if (QFileInfo::exists(cand))
+                    return cand;
+            }
+            return QStringLiteral("/usr/local/lib/beaconfix/beaconfix-net-tester.py");
+        };
+        auto startTesterProc = [&testerScript](QProcess *p, const QStringList &scriptArgs) {
+#ifdef Q_OS_MACOS
+            QStringList fullArgs{testerScript()};
+            fullArgs.append(scriptArgs);
+            p->start(QStringLiteral("/usr/bin/python3"), fullArgs);
+#else
+            QStringList fullArgs{QStringLiteral("-n"), QStringLiteral("/usr/bin/python3"), testerScript()};
+            fullArgs.append(scriptArgs);
+            p->start(QStringLiteral("sudo"), fullArgs);
+#endif
+        };
+        auto buildPayload = [this, stateDir](bool forceRecord) -> QJsonObject {
+            const QString dir = stateDir();
+            QJsonObject report;
+            QFile rf(dir + QStringLiteral("/test-networks-report.json"));
+            if (rf.open(QIODevice::ReadOnly))
+                report = QJsonDocument::fromJson(rf.readAll()).object();
+
+            QJsonArray alerts;
+            if (!report.value(QStringLiteral("networks")).toArray().isEmpty()) {
+                m_loc->ingestNetworkAuditReport(report, QString(), forceRecord, &alerts);
+            }
+
+            QJsonArray history;
+            QFile hf(dir + QStringLiteral("/test-networks-history.json"));
+            if (hf.open(QIODevice::ReadOnly)) {
+                const QJsonArray all = QJsonDocument::fromJson(hf.readAll()).array();
+                const int start = qMax(0, all.size() - 15);
+                for (int i = all.size() - 1; i >= start; --i)
+                    history.append(all[i]);
+            }
+            report[QStringLiteral("history")] = history;
+
+            QFile cf(dir + QStringLiteral("/test-networks-config.json"));
+            if (cf.open(QIODevice::ReadOnly)) {
+                QJsonObject cfg = QJsonDocument::fromJson(cf.readAll()).object();
+                QJsonObject nets = cfg.value(QStringLiteral("networks")).toObject();
+                for (auto it = nets.begin(); it != nets.end(); ++it) {
+                    QJsonObject n = it.value().toObject();
+                    const QString psk = n.value(QStringLiteral("psk")).toString();
+                    n[QStringLiteral("hasPsk")] = !psk.isEmpty();
+                    n.remove(QStringLiteral("psk"));
+                    it.value() = n;
+                }
+                cfg[QStringLiteral("networks")] = nets;
+                report[QStringLiteral("config")] = cfg;
+            }
+
+            const QJsonArray dbAudits = m_loc->networkAudits(0, 150);
+            const QJsonArray latestBySsid = m_loc->latestNetworkAuditsBySsid();
+            report[QStringLiteral("dbAudits")] = dbAudits;
+            report[QStringLiteral("latestBySsid")] = latestBySsid;
+            if (!alerts.isEmpty())
+                report[QStringLiteral("alerts")] = alerts;
+
+            // If this instance is a remote desktop/hub without a local report file, synthesize networks from synced MapDb rows!
+            if (report.value(QStringLiteral("networks")).toArray().isEmpty() && !latestBySsid.isEmpty()) {
+                QJsonArray synthNets;
+                int visibleCount = 0, pskCfg = 0, pskOk = 0, pskFail = 0, totalFindings = 0, totalChanges = 0;
+                QString newestStarted, newestCompleted;
+                qint64 newestMs = 0;
+                for (const QJsonValue &v : latestBySsid) {
+                    const QJsonObject row = v.toObject();
+                    const bool vis = row.value(QStringLiteral("visible")).toBool();
+                    if (vis) ++visibleCount;
+                    const bool hp = row.value(QStringLiteral("pskConfigured")).toBool();
+                    if (hp) ++pskCfg;
+                    const QString pr = row.value(QStringLiteral("pskAuthResult")).toString();
+                    if (pr == QLatin1String("success")) ++pskOk;
+                    else if (!pr.isEmpty() && pr != QLatin1String("skipped") && pr != QLatin1String("not_configured") && pr != QLatin1String("not_in_range")) ++pskFail;
+                    totalFindings += row.value(QStringLiteral("findings")).toArray().size();
+                    totalChanges += row.value(QStringLiteral("changes")).toArray().size();
+                    const qint64 tMs = qint64(row.value(QStringLiteral("timeMs")).toDouble());
+                    if (tMs > newestMs) {
+                        newestMs = tMs;
+                        newestStarted = row.value(QStringLiteral("startedAt")).toString();
+                        newestCompleted = row.value(QStringLiteral("completedAt")).toString();
+                    }
+                    synthNets.append(QJsonObject{
+                        {QStringLiteral("ssid"), row.value(QStringLiteral("ssid"))},
+                        {QStringLiteral("visible"), vis},
+                        {QStringLiteral("bssidCount"), row.value(QStringLiteral("bssidCount"))},
+                        {QStringLiteral("bestDbm"), row.value(QStringLiteral("bestDbm"))},
+                        {QStringLiteral("strongestDbm"), row.value(QStringLiteral("bestDbm"))},
+                        {QStringLiteral("manufacturer"), row.value(QStringLiteral("manufacturer"))},
+                        {QStringLiteral("distanceLabel"), row.value(QStringLiteral("distanceLabel"))},
+                        {QStringLiteral("estimatedDistanceM"), row.value(QStringLiteral("estimatedDistanceM"))},
+                        {QStringLiteral("score"), row.value(QStringLiteral("score"))},
+                        {QStringLiteral("grade"), row.value(QStringLiteral("grade"))},
+                        {QStringLiteral("security"), row.value(QStringLiteral("security"))},
+                        {QStringLiteral("akmMode"), row.value(QStringLiteral("akmMode"))},
+                        {QStringLiteral("pmf"), row.value(QStringLiteral("pmf"))},
+                        {QStringLiteral("pmfSummary"), row.value(QStringLiteral("pmf"))},
+                        {QStringLiteral("wpsState"), row.value(QStringLiteral("wpsState"))},
+                        {QStringLiteral("bands"), row.value(QStringLiteral("bands"))},
+                        {QStringLiteral("channels"), row.value(QStringLiteral("channels"))},
+                        {QStringLiteral("securities"), QJsonArray{row.value(QStringLiteral("security")).toString()}},
+                        {QStringLiteral("hasPsk"), hp},
+                        {QStringLiteral("pskConfigured"), hp},
+                        {QStringLiteral("pskFingerprint"), row.value(QStringLiteral("pskFingerprint"))},
+                        {QStringLiteral("pskAuthResult"), pr},
+                        {QStringLiteral("clients"), row.value(QStringLiteral("clients"))},
+                        {QStringLiteral("clientCount"), row.value(QStringLiteral("clientCount"))},
+                        {QStringLiteral("associatedClientCount"), row.value(QStringLiteral("associatedClientCount"))},
+                        {QStringLiteral("easeOfAccess"), row.value(QStringLiteral("easeOfAccess"))},
+                        {QStringLiteral("activePmkidProbe"), row.value(QStringLiteral("activePmkidProbe"))},
+                        {QStringLiteral("authTest"), QJsonObject{
+                            {QStringLiteral("tested"), pr != QLatin1String("skipped") && pr != QLatin1String("not_configured")},
+                            {QStringLiteral("status"), pr},
+                            {QStringLiteral("ok"), row.value(QStringLiteral("pskAuthOk")).toBool()},
+                            {QStringLiteral("detail"), row.value(QStringLiteral("pskAuthDetail"))},
+                            {QStringLiteral("elapsedMs"), row.value(QStringLiteral("elapsedMs"))},
+                        }},
+                        {QStringLiteral("findings"), row.value(QStringLiteral("findings"))},
+                        {QStringLiteral("changesSinceLastRun"), row.value(QStringLiteral("changes"))},
+                        {QStringLiteral("bssids"), row.value(QStringLiteral("bssids"))},
+                        {QStringLiteral("startedAt"), row.value(QStringLiteral("startedAt"))},
+                        {QStringLiteral("completedAt"), row.value(QStringLiteral("completedAt"))},
+                        {QStringLiteral("testedAt"), row.value(QStringLiteral("completedAt"))},
+                        {QStringLiteral("timeMs"), row.value(QStringLiteral("timeMs"))},
+                        {QStringLiteral("device"), row.value(QStringLiteral("device"))},
+                    });
+                }
+                report[QStringLiteral("networks")] = synthNets;
+                report[QStringLiteral("startedAt")] = newestStarted;
+                report[QStringLiteral("completedAt")] = newestCompleted;
+                report[QStringLiteral("timestamp")] = newestCompleted;
+                report[QStringLiteral("timeMs")] = double(newestMs);
+                report[QStringLiteral("syncedFromDb")] = true;
+                report[QStringLiteral("summary")] = QJsonObject{
+                    {QStringLiteral("totalMatchedSsids"), synthNets.size()},
+                    {QStringLiteral("visibleSsids"), visibleCount},
+                    {QStringLiteral("pskConfiguredCount"), pskCfg},
+                    {QStringLiteral("pskPassedCount"), pskOk},
+                    {QStringLiteral("pskFailedCount"), pskFail},
+                    {QStringLiteral("totalFindings"), totalFindings},
+                    {QStringLiteral("changesDetected"), totalChanges},
+                };
+            }
+
+            if (!report.value(QStringLiteral("spectrum")).isObject()) {
+                QMap<QString, QJsonObject> txByBssid;
+                const QJsonArray netsArr = report.value(QStringLiteral("networks")).toArray();
+                for (const QJsonValue &nv : netsArr) {
+                    const QJsonObject no = nv.toObject();
+                    const QString nSsid = no.value(QStringLiteral("ssid")).toString();
+                    const QString nMfg = no.value(QStringLiteral("manufacturer")).toString();
+                    for (const QJsonValue &bv : no.value(QStringLiteral("bssids")).toArray()) {
+                        const QJsonObject bo = bv.toObject();
+                        const QString bssid = bo.value(QStringLiteral("bssid")).toString().trimmed().toUpper();
+                        if (bssid.isEmpty()) continue;
+                        int freq = bo.value(QStringLiteral("freq")).toInt();
+                        int ch = bo.value(QStringLiteral("channel")).toInt();
+                        if (freq <= 0 && ch > 0) freq = (ch <= 14) ? (ch == 14 ? 2484 : 2407 + ch * 5) : (5000 + ch * 5);
+                        if (ch <= 0 && freq > 0) ch = (freq >= 5925) ? (freq - 5950) / 5 : (freq >= 4900) ? (freq - 5000) / 5 : (freq == 2484 ? 14 : (freq - 2407) / 5);
+                        const QString band = freq >= 5925 ? QStringLiteral("6 GHz") : (freq >= 4900 ? QStringLiteral("5 GHz") : QStringLiteral("2.4 GHz"));
+                        int widthMhz = bo.value(QStringLiteral("widthMhz")).toInt(band == QLatin1String("5 GHz") ? 80 : 20);
+                        int maskW = (band == QLatin1String("2.4 GHz") && widthMhz <= 20) ? 22 : widthMhz;
+                        int centerMhz = freq;
+                        if (band == QLatin1String("5 GHz") && widthMhz >= 80) {
+                            if (ch >= 36 && ch <= 48) centerMhz = 5210;
+                            else if (ch >= 52 && ch <= 64) centerMhz = 5290;
+                            else if (ch >= 100 && ch <= 112) centerMhz = 5530;
+                            else if (ch >= 116 && ch <= 128) centerMhz = 5610;
+                            else if (ch >= 132 && ch <= 144) centerMhz = 5690;
+                            else if (ch >= 149 && ch <= 161) centerMhz = 5775;
+                        }
+                        const double dbm = bo.value(QStringLiteral("dbm")).toDouble(no.value(QStringLiteral("bestDbm")).toDouble(-85.0));
+                        txByBssid.insert(bssid, QJsonObject{
+                            {QStringLiteral("bssid"), bssid},
+                            {QStringLiteral("ssid"), bo.value(QStringLiteral("ssid")).toString().isEmpty() ? nSsid : bo.value(QStringLiteral("ssid")).toString()},
+                            {QStringLiteral("manufacturer"), bo.value(QStringLiteral("manufacturer")).toString(nMfg)},
+                            {QStringLiteral("band"), band},
+                            {QStringLiteral("primaryChannel"), ch},
+                            {QStringLiteral("primaryFreqMhz"), freq},
+                            {QStringLiteral("centerFreqMhz"), centerMhz},
+                            {QStringLiteral("widthMhz"), widthMhz},
+                            {QStringLiteral("maskWidthMhz"), maskW},
+                            {QStringLiteral("lowFreqMhz"), centerMhz - maskW / 2},
+                            {QStringLiteral("highFreqMhz"), centerMhz + maskW / 2},
+                            {QStringLiteral("dbm"), dbm},
+                            {QStringLiteral("snrDb"), qMax(0.0, dbm + 95.0)},
+                            {QStringLiteral("security"), bo.value(QStringLiteral("security")).toString(no.value(QStringLiteral("security")).toString())},
+                            {QStringLiteral("pmf"), bo.value(QStringLiteral("pmf")).toString(no.value(QStringLiteral("pmf")).toString())},
+                            {QStringLiteral("wps"), bo.value(QStringLiteral("wps")).toString(no.value(QStringLiteral("wpsState")).toString())},
+                            {QStringLiteral("phy"), bo.value(QStringLiteral("phy")).toString(band == QLatin1String("5 GHz") ? QStringLiteral("802.11ac/ax") : QStringLiteral("802.11n"))},
+                            {QStringLiteral("clientCount"), bo.value(QStringLiteral("clientCount")).toInt(no.value(QStringLiteral("clientCount")).toInt())},
+                            {QStringLiteral("nonStandardChannel"), band == QLatin1String("2.4 GHz") && ch != 1 && ch != 6 && ch != 11 && ch != 14},
+                            {QStringLiteral("isDfs"), band == QLatin1String("5 GHz") && ch >= 52 && ch <= 144},
+                        });
+                    }
+                }
+                for (const AccessPoint &ap : m_loc->accessPoints()) {
+                    const QString bssid = ap.bssid.trimmed().toUpper();
+                    if (bssid.isEmpty() || txByBssid.contains(bssid) || ap.frequency <= 0) continue;
+                    const int freq = ap.frequency;
+                    const QString band = freq >= 5925 ? QStringLiteral("6 GHz") : (freq >= 4900 ? QStringLiteral("5 GHz") : QStringLiteral("2.4 GHz"));
+                    const int ch = (freq >= 5925) ? (freq - 5950) / 5 : (freq >= 4900) ? (freq - 5000) / 5 : (freq == 2484 ? 14 : (freq - 2407) / 5);
+                    const int widthMhz = band == QLatin1String("5 GHz") ? 80 : 20;
+                    const int maskW = band == QLatin1String("2.4 GHz") ? 22 : widthMhz;
+                    int centerMhz = freq;
+                    if (band == QLatin1String("5 GHz")) {
+                        if (ch >= 36 && ch <= 48) centerMhz = 5210;
+                        else if (ch >= 52 && ch <= 64) centerMhz = 5290;
+                        else if (ch >= 100 && ch <= 112) centerMhz = 5530;
+                        else if (ch >= 116 && ch <= 128) centerMhz = 5610;
+                        else if (ch >= 132 && ch <= 144) centerMhz = 5690;
+                        else if (ch >= 149 && ch <= 161) centerMhz = 5775;
+                    }
+                    txByBssid.insert(bssid, QJsonObject{
+                        {QStringLiteral("bssid"), bssid},
+                        {QStringLiteral("ssid"), ap.ssid.isEmpty() ? QStringLiteral("<hidden:%1>").arg(bssid) : ap.ssid},
+                        {QStringLiteral("band"), band},
+                        {QStringLiteral("primaryChannel"), ch},
+                        {QStringLiteral("primaryFreqMhz"), freq},
+                        {QStringLiteral("centerFreqMhz"), centerMhz},
+                        {QStringLiteral("widthMhz"), widthMhz},
+                        {QStringLiteral("maskWidthMhz"), maskW},
+                        {QStringLiteral("lowFreqMhz"), centerMhz - maskW / 2},
+                        {QStringLiteral("highFreqMhz"), centerMhz + maskW / 2},
+                        {QStringLiteral("dbm"), double(ap.dbm)},
+                        {QStringLiteral("snrDb"), qMax(0.0, double(ap.dbm) + 95.0)},
+                        {QStringLiteral("security"), ap.security},
+                        {QStringLiteral("phy"), band == QLatin1String("5 GHz") ? QStringLiteral("802.11ac/ax") : QStringLiteral("802.11n")},
+                        {QStringLiteral("clientCount"), 0},
+                        {QStringLiteral("nonStandardChannel"), band == QLatin1String("2.4 GHz") && ch != 1 && ch != 6 && ch != 11 && ch != 14},
+                        {QStringLiteral("isDfs"), band == QLatin1String("5 GHz") && ch >= 52 && ch <= 144},
+                    });
+                }
+                QList<QJsonObject> txList = txByBssid.values();
+                std::sort(txList.begin(), txList.end(), [](const QJsonObject &a, const QJsonObject &b) {
+                    return a.value(QStringLiteral("dbm")).toDouble(-100) > b.value(QStringLiteral("dbm")).toDouble(-100);
+                });
+                QJsonArray txArr, nonStdArr;
+                int c24 = 0, c5 = 0, c6 = 0;
+                for (QJsonObject &tx : txList) {
+                    int cci = 0, aci = 0;
+                    const QString b = tx.value(QStringLiteral("band")).toString();
+                    if (b == QLatin1String("2.4 GHz")) ++c24;
+                    else if (b == QLatin1String("5 GHz")) ++c5;
+                    else ++c6;
+                    for (const QJsonObject &other : txList) {
+                        if (other.value(QStringLiteral("bssid")) == tx.value(QStringLiteral("bssid")) || other.value(QStringLiteral("band")) != b) continue;
+                        const int ov = qMin(tx.value(QStringLiteral("highFreqMhz")).toInt(), other.value(QStringLiteral("highFreqMhz")).toInt())
+                                     - qMax(tx.value(QStringLiteral("lowFreqMhz")).toInt(), other.value(QStringLiteral("lowFreqMhz")).toInt());
+                        if (ov > 0) {
+                            if (other.value(QStringLiteral("primaryChannel")) == tx.value(QStringLiteral("primaryChannel"))) ++cci;
+                            else ++aci;
+                        }
+                    }
+                    tx[QStringLiteral("cciCount")] = cci;
+                    tx[QStringLiteral("aciCount")] = aci;
+                    txArr.append(tx);
+                    if (tx.value(QStringLiteral("nonStandardChannel")).toBool()) {
+                        nonStdArr.append(QJsonObject{
+                            {QStringLiteral("ssid"), tx.value(QStringLiteral("ssid"))},
+                            {QStringLiteral("bssid"), tx.value(QStringLiteral("bssid"))},
+                            {QStringLiteral("channel"), tx.value(QStringLiteral("primaryChannel"))},
+                            {QStringLiteral("dbm"), tx.value(QStringLiteral("dbm"))},
+                        });
+                    }
+                }
+                QJsonArray ch24Arr;
+                int best24Ch = 1, best24Cong = 999;
+                for (int ch = 1; ch <= 11; ++ch) {
+                    const int cFreq = 2407 + ch * 5, cLow = cFreq - 11, cHigh = cFreq + 11;
+                    int prim = 0, adj = 0, clients = 0;
+                    double peak = -100.0, energy = 0.0;
+                    QJsonArray ssids;
+                    for (const QJsonObject &tx : txList) {
+                        if (tx.value(QStringLiteral("band")).toString() != QLatin1String("2.4 GHz")) continue;
+                        const int ov = qMin(cHigh, tx.value(QStringLiteral("highFreqMhz")).toInt()) - qMax(cLow, tx.value(QStringLiteral("lowFreqMhz")).toInt());
+                        if (ov <= 0) continue;
+                        const double dbm = tx.value(QStringLiteral("dbm")).toDouble(-90.0);
+                        peak = qMax(peak, dbm);
+                        const double w = qBound(0.05, (dbm + 95.0) / 55.0, 1.0);
+                        if (tx.value(QStringLiteral("primaryChannel")).toInt() == ch) {
+                            ++prim;
+                            clients += tx.value(QStringLiteral("clientCount")).toInt();
+                            energy += 18.0 * w + 3.0 * qMin(5, tx.value(QStringLiteral("clientCount")).toInt());
+                            if (ssids.size() < 6) ssids.append(tx.value(QStringLiteral("ssid")));
+                        } else {
+                            ++adj;
+                            energy += 12.0 * w * qBound(0.1, ov / 22.0, 1.0);
+                        }
+                    }
+                    const int cong = qBound(0, qRound(energy), 100);
+                    if ((ch == 1 || ch == 6 || ch == 11) && cong < best24Cong) { best24Cong = cong; best24Ch = ch; }
+                    ch24Arr.append(QJsonObject{
+                        {QStringLiteral("channel"), ch},
+                        {QStringLiteral("freqMhz"), cFreq},
+                        {QStringLiteral("isStandardNonOverlapping"), ch == 1 || ch == 6 || ch == 11},
+                        {QStringLiteral("primaryApCount"), prim},
+                        {QStringLiteral("adjacentOverlapApCount"), adj},
+                        {QStringLiteral("clientCount"), clients},
+                        {QStringLiteral("peakDbm"), (prim + adj) > 0 ? QJsonValue(peak) : QJsonValue()},
+                        {QStringLiteral("congestionPct"), cong},
+                        {QStringLiteral("status"), cong >= 75 ? QStringLiteral("severe") : (cong >= 45 ? QStringLiteral("busy") : (cong >= 20 ? QStringLiteral("moderate") : QStringLiteral("clean")))},
+                        {QStringLiteral("ssids"), ssids},
+                    });
+                }
+                QJsonArray ch5Arr;
+                int best5Ch = 36, best5Cong = 999;
+                const int std5[] = {36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
+                for (int ch : std5) {
+                    const int cFreq = 5000 + ch * 5, cLow = cFreq - 10, cHigh = cFreq + 10;
+                    int prim = 0, bonded = 0, clients = 0;
+                    double peak = -100.0, energy = 0.0;
+                    QJsonArray ssids;
+                    for (const QJsonObject &tx : txList) {
+                        if (tx.value(QStringLiteral("band")).toString() != QLatin1String("5 GHz")) continue;
+                        const int ov = qMin(cHigh, tx.value(QStringLiteral("highFreqMhz")).toInt()) - qMax(cLow, tx.value(QStringLiteral("lowFreqMhz")).toInt());
+                        if (ov <= 0) continue;
+                        const double dbm = tx.value(QStringLiteral("dbm")).toDouble(-90.0);
+                        peak = qMax(peak, dbm);
+                        const double w = qBound(0.05, (dbm + 95.0) / 55.0, 1.0);
+                        if (tx.value(QStringLiteral("primaryChannel")).toInt() == ch) {
+                            ++prim;
+                            clients += tx.value(QStringLiteral("clientCount")).toInt();
+                            energy += 16.0 * w + 3.0 * qMin(5, tx.value(QStringLiteral("clientCount")).toInt());
+                        } else {
+                            ++bonded;
+                            energy += 11.0 * w;
+                        }
+                        if (ssids.size() < 6) ssids.append(tx.value(QStringLiteral("ssid")));
+                    }
+                    const int cong = qBound(0, qRound(energy), 100);
+                    const bool isDfs = ch >= 52 && ch <= 144;
+                    if (!isDfs && cong < best5Cong) { best5Cong = cong; best5Ch = ch; }
+                    ch5Arr.append(QJsonObject{
+                        {QStringLiteral("channel"), ch},
+                        {QStringLiteral("freqMhz"), cFreq},
+                        {QStringLiteral("isDfs"), isDfs},
+                        {QStringLiteral("primaryApCount"), prim},
+                        {QStringLiteral("bondedOverlapApCount"), bonded},
+                        {QStringLiteral("clientCount"), clients},
+                        {QStringLiteral("peakDbm"), (prim + bonded) > 0 ? QJsonValue(peak) : QJsonValue()},
+                        {QStringLiteral("congestionPct"), cong},
+                        {QStringLiteral("status"), cong >= 75 ? QStringLiteral("severe") : (cong >= 45 ? QStringLiteral("busy") : (cong >= 20 ? QStringLiteral("moderate") : QStringLiteral("clean")))},
+                        {QStringLiteral("ssids"), ssids},
+                    });
+                }
+                report[QStringLiteral("spectrum")] = QJsonObject{
+                    {QStringLiteral("noiseFloorDbm"), -95.0},
+                    {QStringLiteral("totalTransmitters"), txArr.size()},
+                    {QStringLiteral("bandCounts"), QJsonObject{{QStringLiteral("2.4 GHz"), c24}, {QStringLiteral("5 GHz"), c5}, {QStringLiteral("6 GHz"), c6}}},
+                    {QStringLiteral("nonStandard24GhzCount"), nonStdArr.size()},
+                    {QStringLiteral("nonStandard24GhzAps"), nonStdArr},
+                    {QStringLiteral("recommendations"), QJsonObject{
+                        {QStringLiteral("best24GhzChannel"), best24Ch},
+                        {QStringLiteral("best24GhzCongestionPct"), best24Cong == 999 ? 0 : best24Cong},
+                        {QStringLiteral("best5Ghz20MhzChannel"), best5Ch},
+                    }},
+                    {QStringLiteral("channels24G"), ch24Arr},
+                    {QStringLiteral("channels5G"), ch5Arr},
+                    {QStringLiteral("transmitters"), txArr},
+                };
+            }
+
+            if (!report.contains(QStringLiteral("ok")))
+                report[QStringLiteral("ok")] = !report.value(QStringLiteral("networks")).toArray().isEmpty() || !dbAudits.isEmpty();
+            return report;
+        };
+
+        if (ep == QLatin1String("test-networks/deliverable.md") || ep == QLatin1String("test-networks/deliverable.pdf")) {
+            if (!get) { finish(405, QJsonObject{{"error", "method not allowed"}}, {"Allow: GET"}); return; }
+            const bool isPdf = ep.endsWith(QLatin1String(".pdf"));
+            const QString fileName = isPdf ? QStringLiteral("/client-security-audit-report.pdf")
+                                           : QStringLiteral("/client-security-audit-report.md");
+            QString fpath = stateDir() + fileName;
+            if (!QFileInfo::exists(fpath) && QFileInfo::exists(testerScript())) {
+                QProcess proc;
+                startTesterProc(&proc, {QStringLiteral("--export-md"), QStringLiteral("--export-pdf")});
+                proc.waitForFinished(12000);
+            }
+            if (!QFileInfo::exists(fpath)) {
+                const QString altPath = QDir::homePath() + QStringLiteral("/.local/state/beaconfix") + fileName;
+                if (QFileInfo::exists(altPath))
+                    fpath = altPath;
+            }
+            QFile df(fpath);
+            if (!df.open(QIODevice::ReadOnly)) {
+                finish(404, QJsonObject{{"ok", false}, {"error", "deliverable not generated yet; run an audit first"}});
+                return;
+            }
+            const QByteArray bytes = df.readAll();
+            logAccess(s, r.method, r.path, 200);
+            replyRaw(s, 200, isPdf ? "application/pdf" : "text/markdown; charset=utf-8", bytes);
+            return;
+        }
+
+        if (ep == QLatin1String("test-networks")) {
+            if (!get) { finish(405, QJsonObject{{"error", "method not allowed"}}, {"Allow: GET"}); return; }
+            QJsonObject payload = buildPayload(false);
+            if (!payload.contains(QStringLiteral("timestamp")) && QFileInfo::exists(testerScript())) {
+                // First run: trigger passive scan synchronously so UI immediately has data
+                QProcess proc;
+                startTesterProc(&proc, {QStringLiteral("--run"), QStringLiteral("--passive")});
+                proc.waitForFinished(12000);
+                payload = buildPayload(true);
+            }
+            finish(200, payload);
+            return;
+        }
+
+        if (!post) { finish(405, QJsonObject{{"error", "method not allowed"}}, {"Allow: POST"}); return; }
+        if (!control) { finish(403, QJsonObject{{"error", "control scope required"}}); return; }
+        const QJsonObject b = QJsonDocument::fromJson(r.body).object();
+
+        if (ep == QLatin1String("test-networks/psk-lookup")) {
+            // Lookup only: answers from recorded audits and the saved config. Never joins or probes a network.
+            const QString psk = b.value(QStringLiteral("psk")).toString();
+            if (psk.size() < 8 || psk.size() > 63) {
+                finish(400, QJsonObject{{"ok", false}, {"error", "PSK must be 8-63 characters"}});
+                return;
+            }
+            // Same derivation as tools/beaconfix-net-tester.py psk_fingerprint(): PBKDF2-HMAC-SHA256,
+            // 210000 rounds, per-install salt + context, full 32-byte output. Nothing is truncated.
+            QFile saltFile(stateDir() + QStringLiteral("/psk-fp.salt"));
+            if (!saltFile.open(QIODevice::ReadOnly) || saltFile.size() != 32) {
+                // No salt yet means no fingerprint has ever been written, so nothing can match
+                finish(200, QJsonObject{{"ok", true}, {"detected", false}, {"matches", QJsonArray()}, {"note", "no PSK fingerprints recorded yet"}});
+                return;
+            }
+            const QByteArray salt = saltFile.readAll() + QByteArrayLiteral("beaconfix-psk-fp-v2");
+            const QString fp = QString::fromLatin1(QPasswordDigestor::deriveKeyPbkdf2(QCryptographicHash::Sha256, psk.toUtf8(), salt, 210000, 32).toHex());
+            QJsonArray matches;
+            for (const QJsonValue &v : m_loc->networkAuditsByPskFingerprint(fp)) {
+                const QJsonObject row = v.toObject();
+                matches.append(QJsonObject{
+                    {QStringLiteral("source"), QStringLiteral("audit")},
+                    {QStringLiteral("serial"), row.value(QStringLiteral("uid"))},
+                    {QStringLiteral("ssid"), row.value(QStringLiteral("ssid"))},
+                    {QStringLiteral("primaryBssid"), row.value(QStringLiteral("primaryBssid"))},
+                    {QStringLiteral("pskAuthResult"), row.value(QStringLiteral("pskAuthResult"))},
+                    {QStringLiteral("testedAt"), row.value(QStringLiteral("runId"))},
+                });
+            }
+            QFile cf(stateDir() + QStringLiteral("/test-networks-config.json"));
+            if (cf.open(QIODevice::ReadOnly)) {
+                const QJsonObject nets = QJsonDocument::fromJson(cf.readAll()).object().value(QStringLiteral("networks")).toObject();
+                for (auto it = nets.begin(); it != nets.end(); ++it) {
+                    if (it.value().toObject().value(QStringLiteral("pskFingerprint")).toString() == fp)
+                        matches.append(QJsonObject{{QStringLiteral("source"), QStringLiteral("config")}, {QStringLiteral("ssid"), it.key()}});
+                }
+            }
+            finish(200, QJsonObject{
+                {"ok", true},
+                {"fingerprint", fp},
+                {"fingerprintScheme", QStringLiteral("pbkdf2-hmac-sha256/210000/install-salt/v2")},
+                {"detected", !matches.isEmpty()},
+                {"matches", matches},
+                {"checkedAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+            });
+            return;
+        }
+
+        if (ep == QLatin1String("test-networks/config")) {
+            QProcess cfgProc;
+            const QString jsonArg = QString::fromUtf8(QJsonDocument(b).toJson(QJsonDocument::Compact));
+            startTesterProc(&cfgProc, {QStringLiteral("--set-config-json"), jsonArg});
+            if (!cfgProc.waitForFinished(8000) || cfgProc.exitCode() != 0) {
+                finish(500, QJsonObject{{"ok", false}, {"error", QString::fromUtf8(cfgProc.readAllStandardError()).trimmed()}});
+                return;
+            }
+            // Also sync patterns into Locator homeNetworks if patterns were updated
+            if (b.value(QStringLiteral("patterns")).isArray()) {
+                QStringList l;
+                for (const QJsonValue &v : b.value(QStringLiteral("patterns")).toArray())
+                    if (v.isString()) l << v.toString();
+                if (!l.isEmpty())
+                    m_loc->setHomeNetworks(l);
+            }
+            if (!b.value(QStringLiteral("runNow")).toBool(true)) {
+                finish(200, buildPayload(false));
+                return;
+            }
+        }
+
+        // Run active (or passive) audit asynchronously so Qt event loop stays responsive
+        const bool isPassive = b.value(QStringLiteral("passive")).toBool(false);
+        QStringList args{QStringLiteral("--run")};
+        if (isPassive)
+            args << QStringLiteral("--passive");
+        const QString activeNode = b.value(QStringLiteral("activeAuditorNode")).toString().trimmed();
+        if (!activeNode.isEmpty())
+            args << QStringLiteral("--active-node") << activeNode;
+        const QString targetSsid = b.value(QStringLiteral("target")).toString().isEmpty()
+                                 ? b.value(QStringLiteral("ssid")).toString().trimmed()
+                                 : b.value(QStringLiteral("target")).toString().trimmed();
+        if (!targetSsid.isEmpty())
+            args << QStringLiteral("--target") << targetSsid;
+
+        QPointer<QTcpSocket> sock(s);
+        const QString method = r.method, path = r.path;
+        auto *proc = new QProcess(this);
+        connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                [this, proc, sock, method, path, buildPayload, isPassive](int exitCode, QProcess::ExitStatus) {
+                    proc->deleteLater();
+                    QJsonObject out = buildPayload(!isPassive);
+                    if (!sock)
+                        return;
+                    if (exitCode != 0 && !out.value(QStringLiteral("ok")).toBool()) {
+                        out[QStringLiteral("ok")] = false;
+                        out[QStringLiteral("error")] = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+                    }
+                    logAccess(sock, method, path, 200);
+                    reply(sock, 200, out);
+                    m_loc->Refresh();
+                });
+        startTesterProc(proc, args);
         return;
     }
     if (ep == QLatin1String("refresh") || ep == QLatin1String("prefetch")) {

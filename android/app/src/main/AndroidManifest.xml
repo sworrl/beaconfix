@@ -57,6 +57,8 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboard|keyboardHidden|navigation"
             android:theme="@style/Theme.BeaconFix.Splash"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -64,7 +66,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <!-- QR codes and links: beaconfix://link/<b64url> · beaconfix://statement/<b64url> · beaconfix://identity/<b64url> · beaconfix://pair?host=&port=
-                 · beaconfix://help · beaconfix://map?lat=&lon=&label= · beaconfix://sighting/<uid> · beaconfix://sightings -->
+                 · beaconfix://help · beaconfix://map?lat=&lon=&label= · beaconfix://weather · beaconfix://sighting/<uid> · beaconfix://sightings -->
             <intent-filter android:autoVerify="false" tools:ignore="AppLinkUrlError">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -72,6 +74,7 @@
                 <data android:scheme="beaconfix" android:host="link" /><data android:scheme="beaconfix" android:host="statement" />
                 <data android:scheme="beaconfix" android:host="identity" /><data android:scheme="beaconfix" android:host="pair" />
                 <data android:scheme="beaconfix" android:host="help" /><data android:scheme="beaconfix" android:host="map" />
+                <data android:scheme="beaconfix" android:host="weather" />
                 <data android:scheme="beaconfix" android:host="sighting" /><data android:scheme="beaconfix" android:host="sightings" />
             </intent-filter>
             <!-- The legacy QR texts as printed: "BFLNK1:…", "BFLINK1:…", "BFID1:…" (Android matches schemes case-sensitively, so both cases) -->

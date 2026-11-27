@@ -1,3 +1,4 @@
+#include <signal.h>
 #include "mapdb.h"
 #include "fitjson.h"
 #include "hibf.h"
@@ -41,7 +42,10 @@ static QString localIso(const QString &t)
 
 static QJsonObject peRow(const QSqlQuery &q, bool withRaw);   // a plate_events row as JSON (below)
 
-static const char MAGIC[5] = {'B', 'F', 'D', 'B', 1};
+// Format 2 (current): ChaCha20-Poly1305. Format 1 (BFDB\1, AES-256-GCM) is still read so an existing
+// master migrates the first time it is saved; the old file is kept beside it as a .aes-gcm backup.
+static const char MAGIC_V1[5] = {'B', 'F', 'D', 'B', 1};
+static const char MAGIC_V2[5] = {'B', 'F', 'D', 'B', 2};
 static const int NONCE_LEN = 12, TAG_LEN = 16, KEY_LEN = 32;
 
 // ── Crypto ────────────────────────────────────────────────────────────────────
@@ -52,7 +56,7 @@ QByteArray MapDb::encrypt(const QByteArray &key, const QByteArray &plain, QStrin
     QByteArray out(plain.size() + TAG_LEN, 0);
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int len = 0, total = 0; bool ok = ctx
-        && EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
+        && EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), nullptr, nullptr, nullptr) == 1
         && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, NONCE_LEN, nullptr) == 1
         && EVP_EncryptInit_ex(ctx, nullptr, nullptr, reinterpret_cast<const unsigned char *>(key.constData()), reinterpret_cast<const unsigned char *>(nonce.constData())) == 1
         && EVP_EncryptUpdate(ctx, reinterpret_cast<unsigned char *>(out.data()), &len, reinterpret_cast<const unsigned char *>(plain.constData()), plain.size()) == 1;
@@ -61,21 +65,23 @@ QByteArray MapDb::encrypt(const QByteArray &key, const QByteArray &plain, QStrin
     total += len;
     ok = ok && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, TAG_LEN, out.data() + total) == 1;
     EVP_CIPHER_CTX_free(ctx);
-    if (!ok) { *error = QStringLiteral("AES-GCM encryption failed"); return {}; }
+    if (!ok) { *error = QStringLiteral("ChaCha20-Poly1305 encryption failed"); return {}; }
     out.resize(total + TAG_LEN);
-    return QByteArray(MAGIC, 5) + nonce + out;
+    return QByteArray(MAGIC_V2, 5) + nonce + out;
 }
 
 QByteArray MapDb::decrypt(const QByteArray &key, const QByteArray &blob, QString *error)
 {
-    if (blob.size() < 5 + NONCE_LEN + TAG_LEN || blob.left(5) != QByteArray(MAGIC, 5)) { *error = QStringLiteral("not a BeaconFix database file"); return {}; }
+    const bool v1 = blob.left(5) == QByteArray(MAGIC_V1, 5);
+    const bool v2 = blob.left(5) == QByteArray(MAGIC_V2, 5);
+    if (blob.size() < 5 + NONCE_LEN + TAG_LEN || (!v1 && !v2)) { *error = QStringLiteral("not a BeaconFix database file"); return {}; }
     const QByteArray nonce = blob.mid(5, NONCE_LEN);
     const QByteArray body = blob.mid(5 + NONCE_LEN, blob.size() - 5 - NONCE_LEN - TAG_LEN);
     QByteArray tag = blob.right(TAG_LEN);
     QByteArray out(body.size(), 0);
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int len = 0, total = 0; bool ok = ctx
-        && EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
+        && EVP_DecryptInit_ex(ctx, v2 ? EVP_chacha20_poly1305() : EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
         && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, NONCE_LEN, nullptr) == 1
         && EVP_DecryptInit_ex(ctx, nullptr, nullptr, reinterpret_cast<const unsigned char *>(key.constData()), reinterpret_cast<const unsigned char *>(nonce.constData())) == 1
         && EVP_DecryptUpdate(ctx, reinterpret_cast<unsigned char *>(out.data()), &len, reinterpret_cast<const unsigned char *>(body.constData()), body.size()) == 1;
@@ -235,7 +241,7 @@ bool MapDb::open(bool readOnly)
     // Read-only copies left by killed CLI runs (the widget times them out): each is a full plaintext copy in tmpfs (RAM)
     for (const QFileInfo &fi : QDir(runtimeDir()).entryInfoList({QStringLiteral("ro-*.db")}, QDir::Files)) {
         const QString pid = fi.completeBaseName().mid(3);
-        if (pid.toLongLong() > 0 && !QFileInfo::exists(QStringLiteral("/proc/") + pid)) QFile::remove(fi.absoluteFilePath());
+        if (pid.toLongLong() > 0 && ::kill(pid_t(pid.toLongLong()), 0) != 0) QFile::remove(fi.absoluteFilePath());
     }
     if (!decryptToLive(readOnly)) return false;
     m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_conn);
@@ -257,14 +263,14 @@ void MapDb::loadSeq()
     QSqlQuery q(m_db);
     q.exec(QStringLiteral("SELECT value FROM kv WHERE key='seq'"));
     m_seq = q.next() ? q.value(0).toLongLong() : 0;
-    for (const char *t : {"aps", "observations", "fixes", "estimates", "anchors", "flock_cameras", "plate_events"}) {
+    for (const char *t : {"aps", "observations", "fixes", "estimates", "anchors", "flock_cameras", "plate_events", "network_audits", "node_detections"}) {
         QSqlQuery m(m_db); m.exec(QStringLiteral("SELECT COALESCE(MAX(seq),0) FROM %1").arg(QLatin1String(t)));
         if (m.next()) m_seq = qMax(m_seq, m.value(0).toLongLong());
     }
     if (m_readOnly) return;
     // Rows from before the sequence column existed (schema ≤ 2) have seq 0 and would never reach a
     // peer: number them once, in storage order, so the first sync carries the whole history.
-    for (const char *t : {"aps", "observations", "fixes"}) {
+    for (const char *t : {"aps", "observations", "fixes", "node_detections"}) {
         QSqlQuery c(m_db); c.exec(QStringLiteral("SELECT COUNT(*) FROM %1 WHERE seq IS NULL OR seq=0").arg(QLatin1String(t)));
         if (!c.next() || c.value(0).toInt() == 0) continue;
         const QString order = QLatin1String(t) == QLatin1String("aps") ? QStringLiteral("rowid") : QStringLiteral("id");
@@ -414,9 +420,21 @@ bool MapDb::schema()
     // phone with /db/sync `nodeDetections`. uid is the phone's merge key (node:sf:<seq> or node:kind:mac:time)
     q.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS node_detections (id INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE, node TEXT NOT NULL, kind TEXT NOT NULL,"
                           " mac TEXT NOT NULL, ssid TEXT, rssi INTEGER, ch INTEGER, detail TEXT, time TEXT, time_ms INTEGER NOT NULL, lat REAL, lon REAL, acc REAL,"
-                          " loc_source TEXT, stored INTEGER DEFAULT 0, device TEXT, received_at TEXT)"));
+                          " loc_source TEXT, stored INTEGER DEFAULT 0, device TEXT, received_at TEXT, seq INTEGER DEFAULT 0)"));
+    addCol("node_detections", "seq", "INTEGER DEFAULT 0");
+    q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS node_detections_seq ON node_detections(seq)"));
     q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS node_detections_time ON node_detections(time_ms)"));
     q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS node_detections_mac ON node_detections(mac, time_ms)"));
+    // Automated Test-Network & Clean-Room RF Security Audits (synced across the distributed fleet)
+    q.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS network_audits (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL UNIQUE, run_id TEXT NOT NULL,"
+                          " ssid TEXT NOT NULL, primary_bssid TEXT, bssid_count INTEGER DEFAULT 0, strongest_dbm INTEGER DEFAULT -100, security TEXT, pmf TEXT,"
+                          " ft_80211r INTEGER DEFAULT 0, wps TEXT, pmkid_exposed INTEGER DEFAULT 0, psk_configured INTEGER DEFAULT 0, psk_fingerprint TEXT,"
+                          " psk_auth_result TEXT, score INTEGER DEFAULT 0, grade TEXT, mode TEXT, device TEXT, started_at TEXT, completed_at TEXT,"
+                          " time_ms INTEGER NOT NULL, elapsed_ms INTEGER DEFAULT 0, received_at TEXT, bssids_json TEXT, findings_json TEXT, changes_json TEXT,"
+                          " raw_json TEXT, seq INTEGER DEFAULT 0)"));
+    q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS network_audits_seq ON network_audits(seq)"));
+    q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS network_audits_time ON network_audits(time_ms DESC)"));
+    q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS network_audits_ssid ON network_audits(ssid, time_ms DESC)"));
     // §2.0: what kind of camera (only an ALPR reads plates), and its OSM tags when known
     addCol("flock_cameras", "camera_type", "TEXT DEFAULT ''");
     addCol("flock_cameras", "tags", "TEXT DEFAULT ''");
@@ -604,6 +622,14 @@ bool MapDb::writeBlob(const QByteArray &key, const QByteArray &plain, const QStr
     const QByteArray blob = encrypt(key, plain, error);
     if (blob.isEmpty()) return false;
     QDir().mkpath(QFileInfo(path).path());
+    // First save after the cipher change: keep the AES-GCM master once, untouched, as a rollback point
+    const QString legacyBak = path + QStringLiteral(".aes-gcm.bak");
+    QFile prior(path);
+    if (!QFile::exists(legacyBak) && prior.open(QIODevice::ReadOnly) && prior.read(5) == QByteArray(MAGIC_V1, 5)) {
+        prior.close();
+        if (QFile::copy(path, legacyBak))
+            QFile::setPermissions(legacyBak, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    }
     QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) { *error = f.errorString(); return false; }
     f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
@@ -622,7 +648,7 @@ bool MapDb::isEmpty() const
 
 QJsonObject MapDb::stats() const
 {
-    QJsonObject o{{"open", m_db.isOpen()}, {"path", m_blobPath}, {"encrypted", true}, {"cipher", "AES-256-GCM (OpenSSL)"}, {"keySource", m_keySource},
+    QJsonObject o{{"open", m_db.isOpen()}, {"path", m_blobPath}, {"encrypted", true}, {"cipher", "ChaCha20-Poly1305 (OpenSSL, format 2)"}, {"keySource", m_keySource},
                   {"readOnly", m_readOnly}, {"error", m_error}, {"sizeBytes", double(QFileInfo(m_blobPath).size())}};
     if (!m_db.isOpen()) return o;
     QSqlQuery q(m_db);
@@ -641,6 +667,7 @@ QJsonObject MapDb::stats() const
     q.exec(QStringLiteral("SELECT COUNT(*) FROM aps WHERE source='trilat'")); o["apsTrilat"] = q.next() ? q.value(0).toInt() : 0;
     q.exec(QStringLiteral("SELECT COUNT(*) FROM aps WHERE peer_from IS NOT NULL AND peer_from<>''")); o["apsFromPeers"] = q.next() ? q.value(0).toInt() : 0;
     q.exec(QStringLiteral("SELECT COUNT(DISTINCT device) FROM observations WHERE device<>''")); o["observingDevices"] = q.next() ? q.value(0).toInt() : 0;
+    q.exec(QStringLiteral("SELECT COUNT(*) FROM network_audits")); o["networkAudits"] = q.next() ? q.value(0).toInt() : 0;
     o["seq"] = double(m_seq);
     q.exec(QStringLiteral("SELECT value FROM kv WHERE key='created'")); if (q.next()) o["created"] = q.value(0).toString();
     q.exec(QStringLiteral("SELECT value FROM kv WHERE key='migrated'")); if (q.next()) o["migrated"] = q.value(0).toString();
@@ -1349,6 +1376,63 @@ int MapDb::mergePeerAps(const QJsonArray &aps, const QString &device, QStringLis
     return n;
 }
 
+static QJsonObject naRow(const QSqlQuery &q)
+{
+    auto val = [&](const char *col) -> QVariant { return q.value(QString::fromLatin1(col)); };
+    auto arr = [&](const char *col) -> QJsonArray {
+        const QString s = val(col).toString();
+        return s.isEmpty() ? QJsonArray() : QJsonDocument::fromJson(s.toUtf8()).array();
+    };
+    const QString sec = val("security").toString();
+    const QString pmf = val("pmf").toString();
+    const QString comp = val("completed_at").toString();
+    const qint64 elapsed = val("elapsed_ms").toLongLong();
+    QJsonObject o{
+        {QStringLiteral("uid"), val("uid").toString()},
+        {QStringLiteral("runId"), val("run_id").toString()},
+        {QStringLiteral("ssid"), val("ssid").toString()},
+        {QStringLiteral("primaryBssid"), val("primary_bssid").toString()},
+        {QStringLiteral("bssidCount"), val("bssid_count").toInt()},
+        {QStringLiteral("strongestDbm"), val("strongest_dbm").toInt()},
+        {QStringLiteral("security"), sec},
+        {QStringLiteral("akmMode"), sec},
+        {QStringLiteral("pmf"), pmf},
+        {QStringLiteral("pmfSummary"), pmf},
+        {QStringLiteral("ft11r"), val("ft_80211r").toInt() != 0},
+        {QStringLiteral("wps"), val("wps").toString()},
+        {QStringLiteral("pmkidExposed"), val("pmkid_exposed").toInt() != 0},
+        {QStringLiteral("pskConfigured"), val("psk_configured").toInt() != 0},
+        {QStringLiteral("pskFingerprint"), val("psk_fingerprint").toString()},
+        {QStringLiteral("pskAuthResult"), val("psk_auth_result").toString()},
+        {QStringLiteral("score"), val("score").toInt()},
+        {QStringLiteral("grade"), val("grade").toString()},
+        {QStringLiteral("mode"), val("mode").toString()},
+        {QStringLiteral("device"), val("device").toString()},
+        {QStringLiteral("startedAt"), val("started_at").toString()},
+        {QStringLiteral("completedAt"), comp},
+        {QStringLiteral("testedAt"), comp},
+        {QStringLiteral("lastTestedAt"), comp},
+        {QStringLiteral("timeMs"), double(val("time_ms").toLongLong())},
+        {QStringLiteral("elapsedMs"), double(elapsed)},
+        {QStringLiteral("durationMs"), double(elapsed)},
+        {QStringLiteral("receivedAt"), val("received_at").toString()},
+        {QStringLiteral("bssids"), arr("bssids_json")},
+        {QStringLiteral("findings"), arr("findings_json")},
+        {QStringLiteral("changes"), arr("changes_json")},
+        {QStringLiteral("seq"), val("seq").toDouble()},
+    };
+    const QString rawStr = val("raw_json").toString();
+    if (!rawStr.isEmpty()) {
+        const QJsonObject raw = QJsonDocument::fromJson(rawStr.toUtf8()).object();
+        for (const char *k : {"pskAudit", "recommendations", "bands", "randomMac", "joinAudit", "ispInfo", "speedTest", "dhcpInfo", "manufacturer", "estimatedDistanceM", "distanceLabel", "clients", "clientCount", "associatedClientCount", "easeOfAccess", "activePmkidProbe"}) {
+            const QString key = QLatin1String(k);
+            if (raw.contains(key))
+                o[key] = raw.value(key);
+        }
+    }
+    return o;
+}
+
 // Everything with a change sequence after `since`, oldest first, capped — the sync feed
 QJsonObject MapDb::changesSince(qint64 since, int limit, bool *more, qint64 *cursor) const
 {
@@ -1412,15 +1496,37 @@ QJsonObject MapDb::changesSince(qint64 since, int limit, bool *more, qint64 *cur
         const QJsonObject pe = peRow(q, true);
         plateEvents.append(pe); maxSeq = qMax(maxSeq, qint64(pe["seq"].toDouble())); ++total;
     }
+    // Automated Test-Network & Clean-Room RF Security Audits
+    QJsonArray networkAudits;
+    q.prepare(QStringLiteral("SELECT * FROM network_audits WHERE seq>? ORDER BY seq LIMIT ?")); q.addBindValue(double(since)); q.addBindValue(limit + 1);
+    if (q.exec()) while (q.next()) {
+        if (networkAudits.size() >= limit) { if (more) *more = true; break; }
+        const QJsonObject na = naRow(q);
+        networkAudits.append(na); maxSeq = qMax(maxSeq, qint64(na["seq"].toDouble())); ++total;
+    }
+    // ESP32 / Heltec / small-node detections (probes, beacons, deauth alerts, BLE trackers)
+    QJsonArray nodeDetections;
+    q.prepare(QStringLiteral("SELECT uid, node, kind, mac, ssid, rssi, ch, detail, time, time_ms, lat, lon, acc, loc_source, stored, device, seq FROM node_detections WHERE seq>? ORDER BY seq LIMIT ?"));
+    q.addBindValue(double(since)); q.addBindValue(limit + 1);
+    if (q.exec()) while (q.next()) {
+        if (nodeDetections.size() >= limit) { if (more) *more = true; break; }
+        const qint64 rowSeq = q.value(16).toLongLong();
+        QJsonObject nd{{"uid", q.value(0).toString()}, {"node", q.value(1).toString()}, {"kind", q.value(2).toString()}, {"mac", q.value(3).toString()},
+                       {"ssid", q.value(4).toString()}, {"rssi", q.value(5).toInt()}, {"ch", q.value(6).toInt()}, {"detail", q.value(7).toString()},
+                       {"time", q.value(8).toString()}, {"timeMs", double(q.value(9).toLongLong())}, {"locSource", q.value(13).toString()},
+                       {"stored", q.value(14).toInt() != 0}, {"device", q.value(15).toString()}, {"seq", double(rowSeq)}};
+        if (!q.value(10).isNull()) { nd["lat"] = q.value(10).toDouble(); nd["lon"] = q.value(11).toDouble(); nd["acc"] = q.value(12).toDouble(); }
+        nodeDetections.append(nd); maxSeq = qMax(maxSeq, rowSeq); ++total;
+    }
     // The cursor a client should store: when a table hit the cap, the smallest "next" seq across tables keeps ordering safe
     qint64 next = maxSeq;
     if (more && *more) {
         next = m_seq;
-        for (const QJsonArray *arr : {&aps, &obs, &fixes, &anchors, &plateEvents}) if (arr->size() >= limit) next = qMin(next, qint64(arr->last().toObject()["seq"].toDouble()));
+        for (const QJsonArray *arr : {&aps, &obs, &fixes, &anchors, &plateEvents, &networkAudits, &nodeDetections}) if (arr->size() >= limit) next = qMin(next, qint64(arr->last().toObject()["seq"].toDouble()));
         // every table is complete up to `next` only if the others have no rows in (since, next] beyond what we returned — they were read fully or capped at ≥ next
     }
     if (cursor) *cursor = (more && *more) ? next : m_seq;
-    out["since"] = double(since); out["aps"] = aps; out["observations"] = obs; out["fixes"] = fixes; out["anchors"] = anchors; out["plateEvents"] = plateEvents; out["count"] = total;
+    out["since"] = double(since); out["aps"] = aps; out["observations"] = obs; out["fixes"] = fixes; out["anchors"] = anchors; out["plateEvents"] = plateEvents; out["networkAudits"] = networkAudits; out["nodeDetections"] = nodeDetections; out["count"] = total;
     out["cursor"] = double(cursor ? *cursor : m_seq); out["more"] = more ? *more : false;
     return out;
 }
@@ -1511,6 +1617,7 @@ QJsonObject MapDb::exportJson() const
     o["achievements"] = dumpTable(m_db, QStringLiteral("SELECT * FROM achievements"));
     o["kv"] = dumpTable(m_db, QStringLiteral("SELECT * FROM kv"));
     o["flockCameras"] = dumpTable(m_db, QStringLiteral("SELECT * FROM flock_cameras"));
+    o["networkAudits"] = networkAudits(0, 5000);
     {   // plate events (records; the media are binary and stay in the database)
         QJsonArray pe; QSqlQuery q(m_db); q.exec(QStringLiteral("SELECT * FROM plate_events ORDER BY id"));
         while (q.next()) { QJsonObject r = peRow(q, true); r.remove(QStringLiteral("seq")); pe.append(r); }
@@ -1557,6 +1664,7 @@ int MapDb::importJson(const QJsonObject &dump, QString *error)
     m_db.commit();
     for (const QJsonValue &v : dump["anchors"].toArray()) if (putAnchor(Anchors::Anchor::fromJson(v.toObject()), false)) ++n;
     for (const QJsonValue &v : dump["plateEvents"].toArray()) { bool created = false, changed = false; mergePlateEvent(v.toObject(), false, &created, &changed); if (changed) ++n; }
+    if (dump["networkAudits"].isArray()) n += qMax(0, ingestNetworkAudits(dump["networkAudits"].toArray(), QStringLiteral("import")));
     if (n) markDirty();
     return n;
 }
@@ -3238,16 +3346,20 @@ int MapDb::ingestNodeDetections(const QJsonArray &rows, const QString &device)
     if (!m_db.isOpen() || m_readOnly) return -1;
     static const QSet<QString> kinds{QStringLiteral("probe"), QStringLiteral("beacon"), QStringLiteral("alert"), QStringLiteral("ble_tracker")};
     const QString now = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
-    int accepted = 0;
+    int accepted = 0, inserted = 0;
     m_db.transaction();
-    QSqlQuery q(m_db);
-    q.prepare(QStringLiteral("INSERT OR IGNORE INTO node_detections (uid, node, kind, mac, ssid, rssi, ch, detail, time, time_ms, lat, lon, acc, loc_source, stored, device, received_at)"
-                             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"));
+    QSqlQuery exists(m_db), q(m_db);
+    exists.prepare(QStringLiteral("SELECT 1 FROM node_detections WHERE uid=?"));
+    q.prepare(QStringLiteral("INSERT OR IGNORE INTO node_detections (uid, node, kind, mac, ssid, rssi, ch, detail, time, time_ms, lat, lon, acc, loc_source, stored, device, received_at, seq)"
+                             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"));
     for (const QJsonValue &v : rows) {
         const QJsonObject o = v.toObject();
         const QString uid = o["uid"].toString().left(160), kind = o["kind"].toString(), mac = o["mac"].toString().left(64);
         const qint64 timeMs = qint64(o["timeMs"].toDouble());
         if (uid.isEmpty() || mac.isEmpty() || !kinds.contains(kind) || timeMs <= 0) continue;
+        exists.addBindValue(uid);
+        if (exists.exec() && exists.next()) { ++accepted; continue; } // already stored: count as accepted without burning a new seq
+        const QString dev = o["device"].toString().isEmpty() ? device : o["device"].toString().left(64);
         const auto real = [&](const char *k) { return o.contains(QLatin1String(k)) && o[QLatin1String(k)].isDouble() ? QVariant(o[QLatin1String(k)].toDouble()) : QVariant(QMetaType(QMetaType::Double)); };
         q.addBindValue(uid);
         q.addBindValue(o["node"].toString().left(64));
@@ -3264,11 +3376,13 @@ int MapDb::ingestNodeDetections(const QJsonArray &rows, const QString &device)
         q.addBindValue(real("acc"));
         q.addBindValue(o["locSource"].toString().left(16));
         q.addBindValue(o["stored"].toBool() ? 1 : 0);
-        q.addBindValue(device);
+        q.addBindValue(dev);
         q.addBindValue(now);
-        if (q.exec()) ++accepted;      // a uid already here counts too: the phone can stop sending it
+        q.addBindValue(double(nextSeq()));
+        if (q.exec()) { ++accepted; if (q.numRowsAffected() > 0) ++inserted; }      // a uid already here counts too: the phone can stop sending it
     }
     m_db.commit();
+    if (inserted > 0) markDirty();
     return accepted;
 }
 
@@ -3296,4 +3410,412 @@ QJsonArray MapDb::nodeDetections(qint64 sinceMs, int limit, const QString &node,
     }
     return out;
 }
+
+// Canonical stored PSK result: tester "VERIFIED" (handshake completed) is stored as "PASS"
+static QString pskAuthResultNorm(const QString &r)
+{
+    return r == QLatin1String("VERIFIED") ? QStringLiteral("PASS") : r;
+}
+
+int MapDb::ingestNetworkAuditReport(const QJsonObject &report, const QString &device, bool forceRecord, QJsonArray *alertsOut)
+{
+    if (!m_db.isOpen() || m_readOnly) return -1;
+    const QJsonArray nets = report.value(QStringLiteral("networks")).toArray();
+    if (nets.isEmpty()) return 0;
+
+    const QString dev = device.trimmed().isEmpty() ? Locator::deviceName() : device.trimmed().left(64);
+    const QString nowIso = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    QString runId = report.value(QStringLiteral("testedAt")).toString();
+    if (runId.isEmpty()) runId = report.value(QStringLiteral("timestamp")).toString();
+    if (runId.isEmpty()) runId = nowIso;
+
+    const QString runStartedAt = report.value(QStringLiteral("startedAt")).toString(runId);
+    const QString runCompletedAt = report.value(QStringLiteral("completedAt")).toString(runId);
+    qint64 runTimeMs = qint64(report.value(QStringLiteral("timeMs")).toDouble(0));
+    if (runTimeMs <= 0) {
+        const QDateTime dt = QDateTime::fromString(runCompletedAt, Qt::ISODateWithMs);
+        runTimeMs = dt.isValid() ? dt.toMSecsSinceEpoch() : QDateTime::currentMSecsSinceEpoch();
+    }
+    const qint64 runElapsedMs = qint64(report.value(QStringLiteral("durationMs")).toDouble(report.value(QStringLiteral("elapsed_s")).toDouble(0) * 1000.0));
+    const QString mode = report.value(QStringLiteral("mode")).toString(
+        report.value(QStringLiteral("activeProbe")).toBool(false) ? QStringLiteral("active") : QStringLiteral("passive"));
+
+    int storedCount = 0;
+    m_db.transaction();
+    QSqlQuery existsQ(m_db), prevQ(m_db), insQ(m_db);
+    existsQ.prepare(QStringLiteral("SELECT 1 FROM network_audits WHERE uid=?"));
+    prevQ.prepare(QStringLiteral("SELECT security, pmf, ft_80211r, wps, pmkid_exposed, psk_configured, psk_fingerprint, psk_auth_result, score, grade, time_ms"
+                                 " FROM network_audits WHERE ssid=? ORDER BY time_ms DESC, id DESC LIMIT 1"));
+    insQ.prepare(QStringLiteral("INSERT OR IGNORE INTO network_audits ("
+                                "uid, run_id, ssid, primary_bssid, bssid_count, strongest_dbm, security, pmf, ft_80211r, wps,"
+                                "pmkid_exposed, psk_configured, psk_fingerprint, psk_auth_result, score, grade, mode, device,"
+                                "started_at, completed_at, time_ms, elapsed_ms, received_at, bssids_json, findings_json, changes_json, raw_json, seq"
+                                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"));
+
+    for (const QJsonValue &v : nets) {
+        const QJsonObject n = v.toObject();
+        const QString ssid = n.value(QStringLiteral("ssid")).toString().trimmed();
+        if (ssid.isEmpty()) continue;
+
+        // The record's own serial (AUD-…) is its identity; older records without one keep the device:run:ssid key
+        const QString serial = n.value(QStringLiteral("serial")).toString();
+        const QString uid = serial.isEmpty() ? QStringLiteral("%1:%2:%3").arg(dev, runId, ssid) : serial;
+        existsQ.addBindValue(uid);
+        if (existsQ.exec() && existsQ.next()) continue;   // Already ingested this exact run's network record
+
+        const QJsonArray bssids = n.value(QStringLiteral("bssids")).toArray();
+        QString primaryBssid = n.value(QStringLiteral("primaryBssid")).toString();
+        bool pmkidExposed = n.value(QStringLiteral("pmkidExposed")).toBool(false);
+        for (const QJsonValue &bv : bssids) {
+            const QJsonObject bo = bv.toObject();
+            if (primaryBssid.isEmpty()) primaryBssid = bo.value(QStringLiteral("bssid")).toString();
+            if (bo.value(QStringLiteral("probe")).toObject().value(QStringLiteral("pmkidExposed")).toBool(false))
+                pmkidExposed = true;
+        }
+        const int bssidCount = n.value(QStringLiteral("bssidCount")).toInt(bssids.size());
+        const int strongestDbm = n.value(QStringLiteral("strongestDbm")).toInt(-100);
+        const QString security = n.value(QStringLiteral("akmMode")).toString(n.value(QStringLiteral("security")).toString());
+        const QString pmf = n.value(QStringLiteral("pmfSummary")).toString(n.value(QStringLiteral("pmf")).toString());
+        const int ft11r = n.value(QStringLiteral("ft11r")).toBool(false) ? 1 : 0;
+        const QString wps = n.value(QStringLiteral("wps")).toString(QStringLiteral("disabled"));
+        const QJsonObject pskAudit = n.value(QStringLiteral("pskAudit")).toObject();
+        const int pskConfigured = (n.value(QStringLiteral("pskConfigured")).toBool(false) || pskAudit.value(QStringLiteral("configured")).toBool(false)) ? 1 : 0;
+        const QString pskFingerprint = n.value(QStringLiteral("pskFingerprint")).toString(pskAudit.value(QStringLiteral("fingerprint")).toString());
+        // Stored as PASS / MISMATCH (the tester reports VERIFIED for a completed handshake); only the fingerprint is kept, never the passphrase
+        const QString pskAuthResult = pskAuthResultNorm(n.value(QStringLiteral("pskAuthResult")).toString(QStringLiteral("UNTESTED")));
+        const int score = n.value(QStringLiteral("score")).toInt(0);
+        const QString grade = n.value(QStringLiteral("grade")).toString(QStringLiteral("?"));
+        const QString startedAt = n.value(QStringLiteral("startedAt")).toString(runStartedAt);
+        const QString completedAt = n.value(QStringLiteral("completedAt")).toString(n.value(QStringLiteral("lastTestedAt")).toString(runCompletedAt));
+        const qint64 netTimeMs = qint64(n.value(QStringLiteral("timeMs")).toDouble(double(runTimeMs)));
+        const qint64 netElapsedMs = qint64(n.value(QStringLiteral("durationMs")).toDouble(double(runElapsedMs)));
+        const QJsonArray findings = n.value(QStringLiteral("findings")).toArray();
+
+        QStringList changeList;
+        for (const QJsonValue &cv : n.value(QStringLiteral("changes")).toArray()) {
+            const QString cs = cv.isString() ? cv.toString() : cv.toObject().value(QStringLiteral("detail")).toString();
+            if (!cs.isEmpty()) changeList << cs;
+        }
+
+        prevQ.addBindValue(ssid);
+        const bool hasPrev = prevQ.exec() && prevQ.next();
+        bool postureDiffers = false;
+        qint64 prevTimeMs = 0;
+        if (hasPrev) {
+            changeList.removeAll(QStringLiteral("Initial automated baseline recorded"));
+            const QString prevSec = prevQ.value(0).toString();
+            const QString prevPmf = prevQ.value(1).toString();
+            const int prevFt = prevQ.value(2).toInt();
+            const QString prevWps = prevQ.value(3).toString();
+            const int prevPmkid = prevQ.value(4).toInt();
+            const int prevPskCfg = prevQ.value(5).toInt();
+            const QString prevPskFp = prevQ.value(6).toString();
+            const QString prevPskAuth = pskAuthResultNorm(prevQ.value(7).toString());
+            const int prevScore = prevQ.value(8).toInt();
+            const QString prevGrade = prevQ.value(9).toString();
+            prevTimeMs = prevQ.value(10).toLongLong();
+
+            auto addDiff = [&](const QString &msg) {
+                postureDiffers = true;
+                if (!changeList.contains(msg)) changeList << msg;
+            };
+            if (prevSec != security)
+                addDiff(QStringLiteral("AKM changed: %1 → %2").arg(prevSec, security));
+            if (prevPmf != pmf)
+                addDiff(QStringLiteral("802.11w PMF changed: %1 → %2").arg(prevPmf, pmf));
+            if (prevFt != ft11r)
+                addDiff(QStringLiteral("802.11r Fast Roaming changed: %1 → %2").arg(prevFt ? QStringLiteral("true") : QStringLiteral("false"), ft11r ? QStringLiteral("true") : QStringLiteral("false")));
+            if (prevWps != wps)
+                addDiff(QStringLiteral("WPS state changed: %1 → %2").arg(prevWps, wps));
+            if (prevPmkid != (pmkidExposed ? 1 : 0))
+                addDiff(QStringLiteral("PMKID exposure changed: %1 → %2").arg(prevPmkid ? QStringLiteral("exposed") : QStringLiteral("mitigated"), pmkidExposed ? QStringLiteral("exposed") : QStringLiteral("mitigated")));
+            if (prevPskCfg != pskConfigured || prevPskFp != pskFingerprint)
+                addDiff(QStringLiteral("Configured Test PSK updated (fingerprint %1 → %2)").arg(prevPskFp.isEmpty() ? QStringLiteral("none") : prevPskFp, pskFingerprint.isEmpty() ? QStringLiteral("none") : pskFingerprint));
+            if (prevPskAuth != pskAuthResult && (pskConfigured || prevPskCfg))
+                addDiff(QStringLiteral("Live PSK Auth status changed: %1 → %2").arg(prevPskAuth, pskAuthResult));
+            if (prevGrade != grade || prevScore != score)
+                addDiff(QStringLiteral("Security Grade changed: %1 (%2) → %3 (%4)").arg(prevGrade).arg(prevScore).arg(grade).arg(score));
+        } else {
+            if (changeList.isEmpty())
+                changeList << QStringLiteral("Initial automated baseline recorded");
+        }
+
+        const QJsonObject ispObj = n.value(QStringLiteral("ispInfo")).toObject();
+        const QJsonObject speedObj = n.value(QStringLiteral("speedTest")).toObject();
+        const QJsonObject dhcpObj = n.value(QStringLiteral("dhcpInfo")).toObject();
+        const QJsonObject joinObj = n.value(QStringLiteral("joinAudit")).toObject();
+        const QString randomMac = n.value(QStringLiteral("randomMac")).toString();
+        const bool hasSpeedOrIsp = !ispObj.value(QStringLiteral("wanIp")).toString().isEmpty()
+                                || speedObj.value(QStringLiteral("downloadMbps")).toDouble() > 0.0;
+
+        const bool shouldStore = !hasPrev || forceRecord || mode == QLatin1String("active")
+                              || !changeList.isEmpty() || postureDiffers || hasSpeedOrIsp
+                              || (netTimeMs - prevTimeMs >= 900000);
+        if (!shouldStore) continue;
+
+        QJsonArray changesJsonArr;
+        for (const QString &c : std::as_const(changeList)) changesJsonArr.append(c);
+
+        const qint64 seq = nextSeq();
+        insQ.addBindValue(uid);
+        insQ.addBindValue(runId);
+        insQ.addBindValue(ssid);
+        insQ.addBindValue(primaryBssid);
+        insQ.addBindValue(bssidCount);
+        insQ.addBindValue(strongestDbm);
+        insQ.addBindValue(security);
+        insQ.addBindValue(pmf);
+        insQ.addBindValue(ft11r);
+        insQ.addBindValue(wps);
+        insQ.addBindValue(pmkidExposed ? 1 : 0);
+        insQ.addBindValue(pskConfigured);
+        insQ.addBindValue(pskFingerprint);
+        insQ.addBindValue(pskAuthResult);
+        insQ.addBindValue(score);
+        insQ.addBindValue(grade);
+        insQ.addBindValue(mode);
+        insQ.addBindValue(dev);
+        insQ.addBindValue(startedAt);
+        insQ.addBindValue(completedAt);
+        insQ.addBindValue(netTimeMs);
+        insQ.addBindValue(netElapsedMs);
+        insQ.addBindValue(nowIso);
+        insQ.addBindValue(QString::fromUtf8(QJsonDocument(bssids).toJson(QJsonDocument::Compact)));
+        insQ.addBindValue(QString::fromUtf8(QJsonDocument(findings).toJson(QJsonDocument::Compact)));
+        insQ.addBindValue(QString::fromUtf8(QJsonDocument(changesJsonArr).toJson(QJsonDocument::Compact)));
+        insQ.addBindValue(QString::fromUtf8(QJsonDocument(n).toJson(QJsonDocument::Compact)));
+        insQ.addBindValue(double(seq));
+
+        if (insQ.exec() && insQ.numRowsAffected() > 0) {
+            ++storedCount;
+            if (alertsOut) {
+                int warnCount = 0, failCount = 0;
+                QStringList notableFindings;
+                for (const QJsonValue &fv : findings) {
+                    const QJsonObject fo = fv.toObject();
+                    const QString sev = fo.value(QStringLiteral("severity")).toString();
+                    if (sev == QLatin1String("fail")) {
+                        ++failCount;
+                        notableFindings << QStringLiteral("FAIL: %1 — %2").arg(fo.value(QStringLiteral("check")).toString(), fo.value(QStringLiteral("detail")).toString());
+                    } else if (sev == QLatin1String("warn")) {
+                        ++warnCount;
+                        notableFindings << QStringLiteral("WARN: %1 — %2").arg(fo.value(QStringLiteral("check")).toString(), fo.value(QStringLiteral("detail")).toString());
+                    }
+                }
+                const bool worthAlert = !hasPrev || postureDiffers || !changeList.isEmpty() || forceRecord || mode == QLatin1String("active") || hasSpeedOrIsp;
+                if (worthAlert) {
+                    QString severity = failCount > 0 || pskAuthResult == QLatin1String("MISMATCH") ? QStringLiteral("critical")
+                                     : (!changeList.isEmpty() && hasPrev) ? QStringLiteral("change")
+                                     : warnCount > 0 ? QStringLiteral("warning")
+                                     : QStringLiteral("ok");
+                    QString title = (!changeList.isEmpty() && hasPrev)
+                        ? QStringLiteral("RF Config/PSK Change Detected on %1 — Grade %2 (%3/100)").arg(ssid, grade).arg(score)
+                        : hasSpeedOrIsp
+                        ? QStringLiteral("Auto-Join Speed & ISP Audit on %1 — ↓%2 / ↑%3 Mbps (%4)")
+                              .arg(ssid)
+                              .arg(speedObj.value(QStringLiteral("downloadMbps")).toDouble(), 0, 'f', 1)
+                              .arg(speedObj.value(QStringLiteral("uploadMbps")).toDouble(), 0, 'f', 1)
+                              .arg(ispObj.value(QStringLiteral("isp")).toString(ispObj.value(QStringLiteral("wanIp")).toString(grade)))
+                        : (!hasPrev)
+                        ? QStringLiteral("New Test Network Audited: %1 — Grade %2 (%3/100)").arg(ssid, grade).arg(score)
+                        : QStringLiteral("Active RF Security Audit: %1 — Grade %2 (%3/100)").arg(ssid, grade).arg(score);
+                    QString summary = changeList.isEmpty()
+                        ? QStringLiteral("%1 · PMF %2 · 802.11r %3 · PSK %4").arg(security, pmf, ft11r ? QStringLiteral("ON") : QStringLiteral("OFF"), pskAuthResult)
+                        : changeList.join(QStringLiteral(" · "));
+                    if (hasSpeedOrIsp) {
+                        summary += QStringLiteral(" · MAC %1 · WAN %2 (%3 %4) · ↓%5 / ↑%6 Mbps · Ping %7ms")
+                            .arg(randomMac.isEmpty() ? QStringLiteral("rand") : randomMac,
+                                 ispObj.value(QStringLiteral("wanIp")).toString(QStringLiteral("—")),
+                                 ispObj.value(QStringLiteral("isp")).toString(QStringLiteral("ISP")),
+                                 ispObj.value(QStringLiteral("asn")).toString(),
+                                 QString::number(speedObj.value(QStringLiteral("downloadMbps")).toDouble(), 'f', 1),
+                                 QString::number(speedObj.value(QStringLiteral("uploadMbps")).toDouble(), 'f', 1),
+                                 QString::number(speedObj.value(QStringLiteral("wanPingMs")).toDouble(), 'f', 1));
+                    }
+                    alertsOut->append(QJsonObject{
+                        {QStringLiteral("uid"), uid},
+                        {QStringLiteral("ssid"), ssid},
+                        {QStringLiteral("primaryBssid"), primaryBssid},
+                        {QStringLiteral("grade"), grade},
+                        {QStringLiteral("score"), score},
+                        {QStringLiteral("security"), security},
+                        {QStringLiteral("pmf"), pmf},
+                        {QStringLiteral("ft11r"), ft11r != 0},
+                        {QStringLiteral("pskAuthResult"), pskAuthResult},
+                        {QStringLiteral("pskFingerprint"), pskFingerprint},
+                        {QStringLiteral("randomMac"), randomMac},
+                        {QStringLiteral("ispInfo"), ispObj},
+                        {QStringLiteral("speedTest"), speedObj},
+                        {QStringLiteral("dhcpInfo"), dhcpObj},
+                        {QStringLiteral("joinAudit"), joinObj},
+                        {QStringLiteral("severity"), severity},
+                        {QStringLiteral("title"), title},
+                        {QStringLiteral("summary"), summary},
+                        {QStringLiteral("changes"), changesJsonArr},
+                        {QStringLiteral("notableFindings"), QJsonArray::fromStringList(notableFindings)},
+                        {QStringLiteral("device"), dev},
+                        {QStringLiteral("mode"), mode},
+                        {QStringLiteral("startedAt"), startedAt},
+                        {QStringLiteral("completedAt"), completedAt},
+                        {QStringLiteral("timeMs"), double(netTimeMs)},
+                        {QStringLiteral("elapsedMs"), double(netElapsedMs)},
+                    });
+                }
+            }
+        }
+    }
+    m_db.commit();
+    if (storedCount > 0) markDirty();
+    return storedCount;
+}
+
+int MapDb::ingestNetworkAudits(const QJsonArray &rows, const QString &device, QJsonArray *alertsOut)
+{
+    if (!m_db.isOpen() || m_readOnly) return -1;
+    if (rows.isEmpty()) return 0;
+    const QString nowIso = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    int accepted = 0, newlyAdded = 0;
+    // Direct SQL build (no prepared statement): the parameterized variant with 28 positional
+    // binds silently inserted zero rows on this QSQLITE driver despite reporting success.
+    for (const QJsonValue &v : rows) {
+        const QJsonObject o = v.toObject();
+        const QString uid = o.value(QStringLiteral("uid")).toString();
+        const QString ssid = o.value(QStringLiteral("ssid")).toString().trimmed();
+        const qint64 timeMs = qint64(o.value(QStringLiteral("timeMs")).toDouble(0));
+        if (uid.isEmpty() || ssid.isEmpty() || timeMs <= 0) continue;
+
+        const QString dev = o.value(QStringLiteral("device")).toString().isEmpty() ? device : o.value(QStringLiteral("device")).toString().left(64);
+        const QString runId = o.value(QStringLiteral("runId")).toString(o.value(QStringLiteral("testedAt")).toString());
+        const QString sec = o.value(QStringLiteral("security")).toString(o.value(QStringLiteral("akmMode")).toString());
+        const QString pmf = o.value(QStringLiteral("pmf")).toString(o.value(QStringLiteral("pmfSummary")).toString());
+        const bool ft11r = o.value(QStringLiteral("ft11r")).toBool(false);
+        const QString wps = o.value(QStringLiteral("wps")).toString(QStringLiteral("disabled"));
+        const bool pmkid = o.value(QStringLiteral("pmkidExposed")).toBool(false);
+        const bool pskCfg = o.value(QStringLiteral("pskConfigured")).toBool(false);
+        const QString pskFp = o.value(QStringLiteral("pskFingerprint")).toString();
+        const QString pskAuth = pskAuthResultNorm(o.value(QStringLiteral("pskAuthResult")).toString(QStringLiteral("UNTESTED")));
+        const int score = o.value(QStringLiteral("score")).toInt(0);
+        const QString grade = o.value(QStringLiteral("grade")).toString(QStringLiteral("?"));
+        const QString mode = o.value(QStringLiteral("mode")).toString(QStringLiteral("passive"));
+        const QString startedAt = o.value(QStringLiteral("startedAt")).toString();
+        const QString completedAt = o.value(QStringLiteral("completedAt")).toString(o.value(QStringLiteral("testedAt")).toString());
+        const qint64 elapsedMs = qint64(o.value(QStringLiteral("elapsedMs")).toDouble(o.value(QStringLiteral("durationMs")).toDouble(0)));
+        const QJsonArray bssids = o.value(QStringLiteral("bssids")).toArray();
+        const QJsonArray findings = o.value(QStringLiteral("findings")).toArray();
+        const QJsonArray changes = o.value(QStringLiteral("changes")).toArray();
+
+        const qint64 seq = m_seq + 1;
+        auto esc = [](const QString &s) { QString r = s; r.replace(QLatin1Char('\''), QLatin1String("''")); return r; };
+        QString sql = QStringLiteral("INSERT OR IGNORE INTO network_audits ("
+            "uid, run_id, ssid, primary_bssid, bssid_count, strongest_dbm, security, pmf, ft_80211r, wps,"
+            "pmkid_exposed, psk_configured, psk_fingerprint, psk_auth_result, score, grade, mode, device,"
+            "started_at, completed_at, time_ms, elapsed_ms, received_at, bssids_json, findings_json, changes_json, raw_json, seq"
+            ") VALUES ('%1','%2','%3','%4',%5,%6,'%7','%8',%9,'%10',%11,%12,'%13','%14',%15,'%16','%17','%18',"
+            "'%19','%20',%21,%22,'%23','%24','%25','%26','%27',%28)")
+            .arg(esc(uid), esc(runId), esc(ssid), esc(o.value(QStringLiteral("primaryBssid")).toString()))
+            .arg(o.value(QStringLiteral("bssidCount")).toInt(bssids.size()))
+            .arg(o.value(QStringLiteral("strongestDbm")).toInt(-100))
+            .arg(esc(sec), esc(pmf))
+            .arg(ft11r ? 1 : 0)
+            .arg(esc(wps))
+            .arg(pmkid ? 1 : 0)
+            .arg(pskCfg ? 1 : 0)
+            .arg(esc(pskFp), esc(pskAuth))
+            .arg(score)
+            .arg(esc(grade), esc(mode), esc(dev))
+            .arg(esc(startedAt), esc(completedAt))
+            .arg(timeMs)
+            .arg(elapsedMs)
+            .arg(esc(nowIso))
+            .arg(esc(QString::fromUtf8(QJsonDocument(bssids).toJson(QJsonDocument::Compact))))
+            .arg(esc(QString::fromUtf8(QJsonDocument(findings).toJson(QJsonDocument::Compact))))
+            .arg(esc(QString::fromUtf8(QJsonDocument(changes).toJson(QJsonDocument::Compact))))
+            .arg(esc(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact))))
+            .arg(seq);
+        QSqlQuery insQ(m_db);
+        if (!insQ.exec(sql)) {
+            qInfo("beaconfix: network_audits insert failed for %s (err: %s)", qPrintable(uid), qPrintable(insQ.lastError().text()));
+            continue;
+        }
+            ++accepted;
+            nextSeq();   // persist the bumped change sequence (kv) after the row insert
+            const int affected = insQ.numRowsAffected();
+            if (affected > 0) {
+                ++newlyAdded;
+                if (alertsOut && (!changes.isEmpty() || mode == QLatin1String("active"))) {
+                    QStringList chStrs;
+                    for (const QJsonValue &cv : changes) chStrs << cv.toString();
+                    alertsOut->append(QJsonObject{
+                        {QStringLiteral("uid"), uid},
+                        {QStringLiteral("ssid"), ssid},
+                        {QStringLiteral("grade"), grade},
+                        {QStringLiteral("score"), score},
+                        {QStringLiteral("security"), sec},
+                        {QStringLiteral("pmf"), pmf},
+                        {QStringLiteral("ft11r"), ft11r},
+                        {QStringLiteral("pskAuthResult"), pskAuth},
+                        {QStringLiteral("severity"), pskAuth == QLatin1String("MISMATCH") ? QStringLiteral("critical") : (!chStrs.isEmpty() ? QStringLiteral("change") : QStringLiteral("ok"))},
+                        {QStringLiteral("title"), QStringLiteral("[%1] %2 — Grade %3 (%4/100)").arg(dev, ssid, grade).arg(score)},
+                        {QStringLiteral("summary"), chStrs.isEmpty() ? QStringLiteral("%1 · PMF %2 · PSK %3").arg(sec, pmf, pskAuth) : chStrs.join(QStringLiteral(" · "))},
+                        {QStringLiteral("changes"), changes},
+                        {QStringLiteral("device"), dev},
+                        {QStringLiteral("mode"), mode},
+                        {QStringLiteral("startedAt"), startedAt},
+                        {QStringLiteral("completedAt"), completedAt},
+                        {QStringLiteral("timeMs"), double(timeMs)},
+                        {QStringLiteral("elapsedMs"), double(elapsedMs)},
+                    });
+                }
+            }
+        }
+    if (newlyAdded > 0) markDirty();
+    return accepted;
+}
+
+QJsonArray MapDb::networkAudits(qint64 sinceMs, int limit, const QString &ssid) const
+{
+    QJsonArray out;
+    if (!m_db.isOpen()) return out;
+    QString where = QStringLiteral(" WHERE time_ms >= ?");
+    if (!ssid.isEmpty()) where += QStringLiteral(" AND ssid = ?");
+    QSqlQuery q(m_db);
+    q.prepare(QStringLiteral("SELECT * FROM network_audits%1 ORDER BY time_ms DESC, id DESC LIMIT ?").arg(where));
+    q.addBindValue(sinceMs);
+    if (!ssid.isEmpty()) q.addBindValue(ssid);
+    q.addBindValue(qBound(1, limit, 5000));
+    if (q.exec()) {
+        while (q.next()) out.append(naRow(q));
+    }
+    return out;
+}
+
+QJsonArray MapDb::latestNetworkAuditsBySsid() const
+{
+    QJsonArray out;
+    if (!m_db.isOpen()) return out;
+    QSqlQuery q(m_db);
+    q.prepare(QStringLiteral("SELECT * FROM network_audits WHERE id IN ("
+                             "SELECT id FROM network_audits a WHERE a.id = ("
+                             "SELECT b.id FROM network_audits b WHERE b.ssid = a.ssid ORDER BY b.time_ms DESC, b.id DESC LIMIT 1"
+                             ")) ORDER BY strongest_dbm DESC, ssid ASC"));
+    if (q.exec()) {
+        while (q.next()) out.append(naRow(q));
+    }
+    return out;
+}
+
+QJsonArray MapDb::networkAuditsByPskFingerprint(const QString &fingerprint, int limit) const
+{
+    QJsonArray out;
+    if (!m_db.isOpen() || fingerprint.isEmpty()) return out;
+    QSqlQuery q(m_db);
+    q.prepare(QStringLiteral("SELECT * FROM network_audits WHERE psk_fingerprint = ? ORDER BY time_ms DESC, id DESC LIMIT ?"));
+    q.addBindValue(fingerprint);
+    q.addBindValue(qBound(1, limit, 500));
+    if (q.exec()) {
+        while (q.next()) out.append(naRow(q));
+    }
+    return out;
+}
+
 

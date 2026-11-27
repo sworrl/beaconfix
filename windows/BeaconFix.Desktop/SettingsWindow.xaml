@@ -1,0 +1,114 @@
+<Window x:Class="BeaconFix.Desktop.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="BeaconFix settings" Width="520" Height="690"
+        Background="{StaticResource Bg}" WindowStartupLocation="CenterOwner" ResizeMode="NoResize">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <TextBlock Text="Settings" FontSize="20" FontWeight="Bold" Margin="0,0,0,12" />
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <CheckBox x:Name="TaskbarWidgetCheck" Content="Show taskbar weather widget (Windows weather replacement)" Foreground="{StaticResource Text}" Margin="0,0,0,4" />
+                <CheckBox x:Name="StartMinimizedCheck" Content="Start minimized to system tray &amp; taskbar widget" Foreground="{StaticResource Text}" Margin="0,0,0,8" />
+                <Border Background="#18FFFFFF" CornerRadius="6" Padding="10,8" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="Taskbar widget display" Foreground="{StaticResource Text}" FontWeight="SemiBold" Margin="0,0,0,6" />
+                        <CheckBox x:Name="WidgetScrollWheelCheck" Content="Cycle widget views with mouse wheel" Foreground="{StaticResource Text}" Margin="0,0,0,4" />
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                            <CheckBox x:Name="WidgetAutoCycleCheck" Content="Auto-cycle views every" Foreground="{StaticResource Text}" VerticalAlignment="Center" />
+                            <TextBox x:Name="WidgetAutoCycleSecondsBox" Width="46" Margin="6,0,6,0" VerticalContentAlignment="Center" />
+                            <TextBlock Text="seconds" Foreground="{StaticResource Muted}" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <TextBlock Text="Views in cycle" Foreground="{StaticResource Muted}" FontSize="11.5" Margin="0,0,0,4" />
+                        <Grid Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <CheckBox x:Name="ViewSunCheck" Content="Hi/Lo &amp; Sun" Foreground="{StaticResource Text}" Margin="0,0,8,3" />
+                            <CheckBox x:Name="ViewSparklineCheck" Grid.Column="1" Content="8h Temp &amp; Rain" Foreground="{StaticResource Text}" Margin="0,0,0,3" />
+                            <CheckBox x:Name="ViewWindCheck" Grid.Row="1" Content="Wind &amp; Pressure" Foreground="{StaticResource Text}" Margin="0,0,8,0" />
+                            <CheckBox x:Name="ViewLocationCheck" Grid.Row="1" Grid.Column="1" Content="Location &amp; Fix" Foreground="{StaticResource Text}" />
+                        </Grid>
+                        <CheckBox x:Name="WidgetEventColCheck" Content="Show smart alert / rain / freeze / wind column" Foreground="{StaticResource Text}" Margin="0,0,0,4" />
+                        <CheckBox x:Name="WidgetHoverSummaryCheck" Content="Show hover preview card on mouse over" Foreground="{StaticResource Text}" />
+                    </StackPanel>
+                </Border>
+                <TextBlock Text="Units" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <ComboBox x:Name="UnitsCombo" Margin="0,0,0,8">
+                    <ComboBoxItem Content="Imperial (°F, mph, in, inHg)" Tag="0" />
+                    <ComboBoxItem Content="Metric (°C, km/h, mm, hPa)" Tag="1" />
+                </ComboBox>
+                <CheckBox x:Name="Clock24Check" Content="24-hour clock" Foreground="{StaticResource Text}" Margin="0,0,0,8" />
+                <TextBlock Text="Weather source" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <ComboBox x:Name="SourceCombo" Margin="0,0,0,8">
+                    <ComboBoxItem Content="Auto: local NOAA radio, then internet" Tag="0" />
+                    <ComboBoxItem Content="Internet only (Open-Meteo / Windy / NWS)" Tag="1" />
+                    <ComboBoxItem Content="NOAA Weather Radio only (SpectraNode)" Tag="2" />
+                </ComboBox>
+                <TextBlock Text="SpectraNode / Gattrose LAN URL" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBox x:Name="SpectraNodeBox" Margin="0,0,0,8" />
+                <TextBlock Text="Atlas LAN URL" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBox x:Name="AtlasUrlBox" Margin="0,0,0,8" />
+                <TextBlock Text="Atlas key (X-Atlas-Key)" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBox x:Name="AtlasKeyBox" Margin="0,0,0,8" />
+                <CheckBox x:Name="ManualLocationCheck" Content="Use a fixed location (when Windows location is denied)" Foreground="{StaticResource Text}" Margin="0,0,0,4" />
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="90" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="ManualLatBox" Margin="0,0,6,0" ToolTip="Latitude" />
+                    <TextBox x:Name="ManualLonBox" Grid.Column="1" Margin="0,0,6,0" ToolTip="Longitude" />
+                    <TextBox x:Name="ManualAccBox" Grid.Column="2" ToolTip="Accuracy in metres" />
+                </Grid>
+                <CheckBox x:Name="AnchorCheck" Content="Use the SpectraNode LAN sensor anchor (when on home LAN)" Foreground="{StaticResource Text}" Margin="0,0,0,4" />
+                <CheckBox x:Name="WindowsLocationCheck" Content="Allow Windows GPS/Wi-Fi as fallback location input" Foreground="{StaticResource Text}" Margin="0,0,0,4" />
+                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                    <CheckBox x:Name="SyncToWindowsCheck" Content="Share BeaconFix location with Windows apps" Foreground="{StaticResource Text}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                    <Button x:Name="AuthorizeWindowsLocBtn" Content="Enable / Sync Now (UAC)" Click="AuthorizeWindowsLoc_Click" Padding="8,2" />
+                </StackPanel>
+                <TextBlock x:Name="OsLocStatusText" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,-4,0,8" />
+                <TextBlock Text="WiGLE API token (optional — encoded or name:token for street-level BSSID lookup)" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBox x:Name="WigleTokenBox" Margin="0,0,0,8" />
+                <TextBlock Text="Forecast source" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <ComboBox x:Name="ProviderCombo" Margin="0,0,0,8">
+                    <ComboBoxItem Content="Open-Meteo (free, no key)" Tag="0" />
+                    <ComboBoxItem Content="Windy point forecast (needs a key)" Tag="1" />
+                </ComboBox>
+                <TextBlock Text="Windy API key (webcams)" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBox x:Name="WindyKeyBox" Margin="0,0,0,8" />
+                <TextBlock Text="Windy point forecast key" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBox x:Name="WindyPointBox" Margin="0,0,0,8" />
+                <TextBlock Text="Forecast refresh (minutes)" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBox x:Name="RefreshBox" Margin="0,0,0,8" />
+                <CheckBox x:Name="AlertsCheck" Content="NWS alerts" Foreground="{StaticResource Text}" Margin="0,0,0,4" />
+                <CheckBox x:Name="AirQualityCheck" Content="Air quality and pollen" Foreground="{StaticResource Text}" Margin="0,0,0,4" />
+                <CheckBox x:Name="NowcastCheck" Content="RainViewer rain nowcast" Foreground="{StaticResource Text}" Margin="0,0,0,8" />
+                <TextBlock Text="Nowcast refresh (minutes)" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBox x:Name="NowcastMinutesBox" Margin="0,0,0,8" />
+                <TextBlock Text="Rain threshold (dBZ)" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBox x:Name="ThresholdBox" Margin="0,0,0,8" />
+                <TextBlock Text="Display name override (blank = BeaconFix place)" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBox x:Name="PlaceLabelBox" Margin="0,0,0,8" />
+                <TextBlock Text="Notifications" Foreground="{StaticResource Muted}" Margin="0,8,0,4" />
+                <CheckBox x:Name="NotifyAlertsCheck" Content="Notify for new NWS alerts" Foreground="{StaticResource Text}" />
+                <CheckBox x:Name="NotifyRainCheck" Content="Notify when rain is within 30 minutes" Foreground="{StaticResource Text}" />
+                <CheckBox x:Name="NotifyFrostCheck" Content="Notify for frost / freeze nights" Foreground="{StaticResource Text}" />
+            </StackPanel>
+        </ScrollViewer>
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Content="Cancel" Click="Cancel_Click" Margin="0,0,8,0" />
+            <Button Content="Save" Click="Save_Click" />
+        </StackPanel>
+    </Grid>
+</Window>

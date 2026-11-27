@@ -31,6 +31,7 @@
 #include <csignal>
 #include <cstdio>
 #include <sys/socket.h>
+#include <signal.h>
 #include <unistd.h>
 
 static int s_sigFd[2] = {-1, -1};
@@ -79,6 +80,7 @@ static void printDevices(QTextStream &out, const QJsonArray &devs)
 int hubMain(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    preferOpenSslTls();
     QCoreApplication::setOrganizationName(QStringLiteral("sworrl"));
     QCoreApplication::setApplicationName(QStringLiteral("beaconfix"));
     QCoreApplication::setApplicationVersion(QStringLiteral(BEACONFIX_VERSION));
@@ -182,12 +184,13 @@ static qint64 runningNodePid()
     QFile f(nodePidFile());
     if (!f.open(QIODevice::ReadOnly)) return 0;
     const qint64 pid = f.readAll().trimmed().toLongLong();
-    return pid > 0 && pid != QCoreApplication::applicationPid() && QFile::exists(QStringLiteral("/proc/%1").arg(pid)) ? pid : 0;
+    return pid > 0 && pid != QCoreApplication::applicationPid() && ::kill(pid_t(pid), 0) == 0 ? pid : 0;
 }
 
 int nodeMain(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    preferOpenSslTls();
     QCoreApplication::setOrganizationName(QStringLiteral("sworrl"));
     QCoreApplication::setApplicationName(QStringLiteral("beaconfix"));
     QCoreApplication::setApplicationVersion(QStringLiteral(BEACONFIX_VERSION));
@@ -195,14 +198,23 @@ int nodeMain(int argc, char **argv)
     p.setApplicationDescription(QStringLiteral("BeaconFix headless node: positions itself, syncs with the hub, computes the hub's jobs (docs/HUB.md)."));
     p.addHelpOption(); p.addVersionOption();
     QCommandLineOption node(QStringLiteral("node"), QStringLiteral("Run as a headless node (systemd: deploy/beaconfix-node.service)."));
+    QCommandLineOption fieldServer(QStringLiteral("field-server"), QStringLiteral("Run as a full-time (best-effort) Field Server heavy store-and-forward relay for small nodes upward to the main hub."));
     QCommandLineOption enroll(QStringLiteral("enroll"), QStringLiteral("With --node: enrol with a hub ('bfs3:…' from beaconfix --server --invite), then exit. The node must not be running."), QStringLiteral("invite"));
     QCommandLineOption enrollName(QStringLiteral("enroll-name"), QStringLiteral("With --enroll: the name the hub knows us by (default: the hostname)."), QStringLiteral("name"));
     QCommandLineOption status(QStringLiteral("status"), QStringLiteral("With --node: print the hub link of this node's database (not live), exit."));
-    p.addOptions({node, enroll, enrollName, status});
+    p.addOptions({node, fieldServer, enroll, enrollName, status});
     p.process(app);
     QTextStream out(stdout);
     Locator::setHeadless(true);
-    qputenv("BEACONFIX_NODE", "1"); qputenv("BEACONFIX_NO_KWALLET", "1"); qputenv("BEACONFIX_NO_BLE", "1");
+    const bool isFieldSrv = p.isSet(fieldServer) || qEnvironmentVariable("BEACONFIX_FIELD_SERVER") == QLatin1String("1") || qEnvironmentVariable("BEACONFIX_NODE_API") == QLatin1String("1");
+    if (isFieldSrv) {
+        Locator::setFieldServerRole(true);
+        qputenv("BEACONFIX_FIELD_SERVER", "1");
+        qputenv("BEACONFIX_NODE_API", "1");
+        if (!qEnvironmentVariableIsSet("BEACONFIX_NODE_MDNS")) qputenv("BEACONFIX_NODE_MDNS", "1");
+    }
+    qputenv("BEACONFIX_NODE", "1"); qputenv("BEACONFIX_NO_KWALLET", "1");
+    if (!isFieldSrv) qputenv("BEACONFIX_NO_BLE", "1");
     if (qEnvironmentVariable("BEACONFIX_NODE_MDNS") != QLatin1String("1")) qputenv("BEACONFIX_NO_MDNS", "1");
 
     if (p.isSet(enroll) || p.isSet(status)) {
@@ -232,11 +244,12 @@ int nodeMain(int argc, char **argv)
         delete loc; QFile::remove(nodePidFile()); return 1;
     }
     ApiServer *api = nullptr;
-    if (qEnvironmentVariable("BEACONFIX_NODE_API") == QLatin1String("1")) { api = new ApiServer(loc, &app); loc->setApiServer(api); }   // the LAN API (port 47822), off by default
+    if (qEnvironmentVariable("BEACONFIX_NODE_API") == QLatin1String("1")) { api = new ApiServer(loc, &app); loc->setApiServer(api); }   // the LAN API (port 47822), on for field servers
     auto *hc = new HubClient(loc, &app);
     loc->setHubClient(hc);
     const QJsonObject st = hc->statusJson();
-    fprintf(stderr, "beaconfix %s node: %s\n  database %s\n  capabilities %s\n", BEACONFIX_VERSION,
+    fprintf(stderr, "beaconfix %s %s: %s\n  database %s\n  capabilities %s\n", BEACONFIX_VERSION,
+            isFieldSrv ? "field-server" : "node",
             st["enrolled"].toBool() ? qPrintable(QStringLiteral("enrolled with %1 as %2 (%3)").arg(st["url"].toString(), st["name"].toString(), st["deviceId"].toString()))
                                     : "NOT enrolled — stop, run beaconfix --node --enroll 'bfs3:…', start",
             qPrintable(loc->mapDb()->path()), QJsonDocument(HubClient::capabilities()).toJson(QJsonDocument::Compact).constData());

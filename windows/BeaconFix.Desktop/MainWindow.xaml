@@ -1,0 +1,423 @@
+<Window x:Class="BeaconFix.Desktop.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:BeaconFix.Desktop.Controls"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="BeaconFix — Wi-Fi positioning, RF map and weather"
+        Icon="Assets/beaconfix.ico"
+        Width="1180" Height="800" MinWidth="820" MinHeight="560"
+        Background="{StaticResource Bg}"
+        WindowStartupLocation="CenterScreen"
+        Loaded="Window_Loaded" Closing="Window_Closing">
+    <Window.Resources>
+        <DataTemplate x:Key="HourTemplate">
+            <Border Background="{StaticResource Panel2}" BorderBrush="{StaticResource Line}" BorderThickness="1"
+                    CornerRadius="8" Width="82" Margin="0,0,7,0" Padding="6,5">
+                <StackPanel>
+                    <TextBlock Text="{Binding Label}" Foreground="{StaticResource Muted}" FontSize="11" HorizontalAlignment="Center" />
+                    <TextBlock Text="{Binding Glyph}" FontSize="22" HorizontalAlignment="Center" Margin="0,2" />
+                    <TextBlock Text="{Binding Temp}" FontWeight="Bold" FontSize="15" HorizontalAlignment="Center" />
+                    <TextBlock Text="{Binding Wind}" Foreground="{StaticResource Muted}" FontSize="10" HorizontalAlignment="Center" />
+                    <TextBlock Text="{Binding Pop}" Foreground="#6CB8FF" FontSize="10" HorizontalAlignment="Center" />
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+        <DataTemplate x:Key="DayTemplate">
+            <Grid Margin="0,2" Height="30">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="72" />
+                    <ColumnDefinition Width="34" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="70" />
+                    <ColumnDefinition Width="90" />
+                    <ColumnDefinition Width="58" />
+                    <ColumnDefinition Width="76" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="{Binding Day}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1" Text="{Binding Glyph}" FontSize="18" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="2" Text="{Binding Text}" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                <TextBlock Grid.Column="3" Text="{Binding Hi}" FontWeight="Bold" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="4" Text="{Binding Lo}" Foreground="{StaticResource Muted}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="5" Text="{Binding Pop}" Foreground="#6CB8FF" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="6" Text="{Binding Precip}" Foreground="{StaticResource Muted}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+            </Grid>
+        </DataTemplate>
+        <DataTemplate x:Key="AlertTemplate">
+            <Border Background="#2A1414" BorderBrush="{Binding Color}" BorderThickness="1,0,0,0" Padding="9,6" Margin="0,0,0,6">
+                <StackPanel>
+                    <TextBlock Text="{Binding Event}" FontWeight="Bold" />
+                    <TextBlock Text="{Binding Headline}" Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="11" MaxHeight="44" />
+                    <TextBlock Text="{Binding Ends}" Foreground="{StaticResource Muted}" FontSize="10" />
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+        <DataTemplate x:Key="SourceTemplate">
+            <Border Background="#66121A2B" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,0,0,6">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding Glyph}" FontSize="22" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <StackPanel Grid.Column="1">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="12" />
+                            <Border Background="#3322D3EE" CornerRadius="4" Padding="5,1" Margin="7,0,0,0" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding Badge}" Foreground="{StaticResource Accent}" FontSize="9" FontWeight="Bold" />
+                            </Border>
+                        </StackPanel>
+                        <TextBlock Text="{Binding Detail}" Foreground="{StaticResource Muted}" FontSize="10" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Updated}" Foreground="#6F7F96" FontSize="9" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Temp}" FontSize="18" FontWeight="Bold" HorizontalAlignment="Right" />
+                        <TextBlock Text="{Binding Condition}" Foreground="{StaticResource Muted}" FontSize="10" HorizontalAlignment="Right" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </DataTemplate>
+        <DataTemplate x:Key="RadioPeriodTemplate">
+            <Grid Margin="0,3">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="92" />
+                    <ColumnDefinition Width="28" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="54" />
+                    <ColumnDefinition Width="54" />
+                    <ColumnDefinition Width="44" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" VerticalAlignment="Top" TextTrimming="CharacterEllipsis" />
+                <TextBlock Grid.Column="1" Text="{Binding Glyph}" FontSize="14" />
+                <TextBlock Grid.Column="2" Text="{Binding Text}" Foreground="{StaticResource Muted}" FontSize="10" TextWrapping="Wrap" MaxHeight="42" />
+                <TextBlock Grid.Column="3" Text="{Binding Hi}" FontWeight="Bold" HorizontalAlignment="Right" />
+                <TextBlock Grid.Column="4" Text="{Binding Lo}" Foreground="{StaticResource Muted}" HorizontalAlignment="Right" />
+                <TextBlock Grid.Column="5" Text="{Binding Pop}" Foreground="#6CB8FF" HorizontalAlignment="Right" />
+            </Grid>
+        </DataTemplate>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.Background>
+            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                <GradientStop x:Name="BackdropStart" Color="#071E33" Offset="0" />
+                <GradientStop x:Name="BackdropEnd" Color="#0B3550" Offset="1" />
+            </LinearGradientBrush>
+        </Grid.Background>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <local:WeatherBackdrop x:Name="WeatherBackdrop" Grid.RowSpan="4" Panel.ZIndex="-2" />
+
+        <!-- Header -->
+        <Border Grid.Row="0" Background="{StaticResource Panel}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="16,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="◎" Foreground="{StaticResource Accent}" FontSize="26" FontWeight="Bold" Margin="0,0,8,0" />
+                    <StackPanel>
+                        <TextBlock Text="BEACONFIX" Foreground="{StaticResource Accent}" FontWeight="Bold" FontSize="12" />
+                        <TextBlock x:Name="PlaceText" Text="Locating…" FontWeight="Bold" FontSize="22" />
+                        <TextBlock x:Name="CoordsText" Text="—" Foreground="{StaticResource Muted}" FontFamily="Consolas" FontSize="11" />
+                    </StackPanel>
+                    <Border Background="{StaticResource Panel2}" CornerRadius="8" Margin="18,0,0,0" Padding="12,6" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock x:Name="TempText" Text="—" FontSize="28" FontWeight="Bold" />
+                            <StackPanel Margin="10,2,0,0">
+                                <TextBlock x:Name="ConditionText" Text="" />
+                                <TextBlock x:Name="FeelsText" Text="" Foreground="{StaticResource Muted}" FontSize="11" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="RefreshButton" Content="⟳ Refresh" Click="RefreshButton_Click" Margin="4,0" />
+                    <Button x:Name="WindyButton" Content="Windy" Click="OpenWindy_Click" Margin="4,0" />
+                    <Button x:Name="LocationButton" Content="📍 Fix location" Click="FixLocation_Click" Margin="4,0" ToolTip="Pan the map to your real position, then press Set fixed" />
+                    <Button x:Name="SettingsButton" Content="Settings" Click="SettingsButton_Click" Margin="4,0" />
+                    <Button x:Name="WidgetsButton" Content="Widgets board" Click="WidgetsButton_Click" Margin="4,0" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Status pills -->
+        <Border Grid.Row="1" Background="{StaticResource Bg}" Padding="16,7">
+            <StackPanel Orientation="Horizontal">
+                <Border Background="#112A33" BorderBrush="#1D4B56" BorderThickness="1" CornerRadius="9" Padding="8,2" Margin="0,0,7,0">
+                    <TextBlock x:Name="SourcePill" Text="WI-FI" Foreground="{StaticResource Accent}" FontSize="10" FontWeight="Bold" />
+                </Border>
+                <Border Background="#2A2413" BorderBrush="#5B4A1D" BorderThickness="1" CornerRadius="9" Padding="8,2" Margin="0,0,7,0">
+                    <TextBlock x:Name="HomePill" Text="AWAY" Foreground="#FBBF24" FontSize="10" FontWeight="Bold" />
+                </Border>
+                <Border Background="#16233A" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="9" Padding="8,2" Margin="0,0,7,0">
+                    <TextBlock x:Name="ApPill" Text="— APs" Foreground="{StaticResource Muted}" FontSize="10" />
+                </Border>
+                <Border Background="#16233A" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="9" Padding="8,2" Margin="0,0,7,0">
+                    <TextBlock x:Name="SecurityPill" Text="RF security —" Foreground="{StaticResource Muted}" FontSize="10" />
+                </Border>
+                <Border Background="#16233A" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="9" Padding="8,2">
+                    <TextBlock x:Name="WeatherPill" Text="Weather —" Foreground="{StaticResource Muted}" FontSize="10" />
+                </Border>
+            </StackPanel>
+        </Border>
+
+        <!-- Tabs -->
+        <TabControl x:Name="Tabs" Grid.Row="2" Background="Transparent" BorderThickness="0" Padding="12,0,12,0" SelectionChanged="Tabs_SelectionChanged">
+            <!-- MAP -->
+            <TabItem Header="Map">
+                <Grid Margin="0,8,0,0">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,7">
+                        <Grid Width="300">
+                            <TextBox x:Name="SearchBox" ToolTip="Search a street address or place (Atlas)" KeyDown="SearchBox_KeyDown" TextChanged="SearchBox_TextChanged" />
+                            <TextBlock x:Name="SearchHint" Text="Search street address or place (Atlas)…" Foreground="{StaticResource Muted}"
+                                       IsHitTestVisible="False" Margin="9,0" VerticalAlignment="Center" FontSize="12" />
+                        </Grid>
+                        <Button Content="Go" Click="SearchButton_Click" Margin="5,0" />
+                        <ComboBox x:Name="LayerCombo" Width="110" Margin="8,0,0,0" SelectionChanged="LayerCombo_SelectionChanged">
+                            <ComboBoxItem Content="Satellite" Tag="2" IsSelected="True" />
+                            <ComboBoxItem Content="Dark" Tag="0" />
+                            <ComboBoxItem Content="Streets" Tag="1" />
+                            <ComboBoxItem Content="Topographic" Tag="3" />
+                        </ComboBox>
+                        <Button Content="⌖ Recenter" Click="Recenter_Click" Margin="5,0" />
+                        <Button Content="⤢ Fit" Click="Fit_Click" Margin="5,0" />
+                        <Button Content="📍 Set fixed" Click="SetFixed_Click" Margin="5,0" ToolTip="Use the map centre as the fixed location" />
+                        <CheckBox x:Name="WindyToggle" Content="Windy map" Foreground="{StaticResource Text}" Margin="12,0,0,0" VerticalAlignment="Center" Checked="WindyToggle_Changed" Unchecked="WindyToggle_Changed" />
+                        <ComboBox x:Name="OverlayCombo" Width="130" Margin="6,0,0,0" SelectionChanged="OverlayCombo_SelectionChanged">
+                            <ComboBoxItem Content="Radar" Tag="radar" IsSelected="True" />
+                            <ComboBoxItem Content="Satellite" Tag="satellite" />
+                            <ComboBoxItem Content="Wind" Tag="wind" />
+                            <ComboBoxItem Content="Gusts" Tag="gust" />
+                            <ComboBoxItem Content="Temperature" Tag="temp" />
+                            <ComboBoxItem Content="Rain" Tag="rain" />
+                            <ComboBoxItem Content="Clouds" Tag="clouds" />
+                            <ComboBoxItem Content="Pressure" Tag="pressure" />
+                            <ComboBoxItem Content="Humidity" Tag="rh" />
+                            <ComboBoxItem Content="Waves" Tag="waves" />
+                        </ComboBox>
+                        <Button Content="Open in browser" Click="OpenWindy_Click" Margin="5,0" />
+                    </StackPanel>
+                    <Grid Grid.Row="1">
+                        <local:MapView x:Name="Map" />
+                        <wv2:WebView2 x:Name="WindyMap" Visibility="Collapsed" />
+                    </Grid>
+                    <TextBlock Grid.Row="2" x:Name="MapStatusText" Text="Drag to pan · wheel to zoom · AP markers are live Wi-Fi beacons"
+                               Foreground="{StaticResource Muted}" FontSize="11" Margin="2,6,0,0" />
+                </Grid>
+            </TabItem>
+
+            <!-- WINDY RADAR -->
+            <TabItem Header="Windy radar">
+                <Grid Margin="0,8,0,0">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,7">
+                        <TextBlock Text="Layer:" VerticalAlignment="Center" Foreground="{StaticResource Muted}" />
+                        <ComboBox x:Name="RadarOverlayCombo" Width="150" Margin="6,0" SelectionChanged="RadarOverlay_SelectionChanged">
+                            <ComboBoxItem Content="Radar" Tag="radar" IsSelected="True" />
+                            <ComboBoxItem Content="Satellite" Tag="satellite" />
+                            <ComboBoxItem Content="Wind" Tag="wind" />
+                            <ComboBoxItem Content="Gusts" Tag="gust" />
+                            <ComboBoxItem Content="Temperature" Tag="temp" />
+                            <ComboBoxItem Content="Rain &amp; thunder" Tag="rain" />
+                            <ComboBoxItem Content="Rain accumulation" Tag="rainAccu" />
+                            <ComboBoxItem Content="Clouds" Tag="clouds" />
+                            <ComboBoxItem Content="Snow accumulation" Tag="snowAccu" />
+                            <ComboBoxItem Content="Pressure" Tag="pressure" />
+                            <ComboBoxItem Content="Humidity" Tag="rh" />
+                        </ComboBox>
+                        <Button Content="Reload" Click="ReloadRadar_Click" Margin="4,0" />
+                        <TextBlock x:Name="RadarStatusText" Text="Live Windy embed. Storm-motion arrows are on the Nowcast tab." VerticalAlignment="Center"
+                                   Foreground="{StaticResource Muted}" FontSize="11" Margin="12,0,0,0" />
+                    </StackPanel>
+                    <wv2:WebView2 x:Name="WindyRadar" Grid.Row="1" />
+                </Grid>
+            </TabItem>
+
+            <!-- WEBCAMS -->
+            <TabItem Header="Webcams">
+                <Grid Margin="0,8,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="250" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Margin="0,0,10,0">
+                        <TextBlock Text="Windy webcams nearby" FontWeight="Bold" Margin="0,0,0,6" />
+                        <Button Content="Refresh webcams" Click="RefreshWebcams_Click" Margin="0,0,0,7" />
+                        <ListBox x:Name="WebcamList" Background="{StaticResource Panel}" Foreground="{StaticResource Text}"
+                                 BorderBrush="{StaticResource Line}" SelectionChanged="WebcamList_SelectionChanged" Height="430" />
+                        <TextBlock x:Name="WebcamStatus" Text="Add a Windy API key in Settings." Foreground="{StaticResource Muted}"
+                                   FontSize="11" TextWrapping="Wrap" Margin="0,6,0,0" />
+                    </StackPanel>
+                    <Border Grid.Column="1" Background="#05080F" CornerRadius="10" BorderBrush="{StaticResource Line}" BorderThickness="1">
+                        <Grid>
+                            <Image x:Name="WebcamImage" Stretch="Uniform" />
+                            <TextBlock x:Name="WebcamTitle" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="12"
+                                       Background="#AA000000" Padding="8,4" Text="" />
+                        </Grid>
+                    </Border>
+                </Grid>
+            </TabItem>
+
+            <!-- FORECAST -->
+            <TabItem Header="Forecast">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,8,0,0">
+                    <StackPanel>
+                        <Border Style="{StaticResource Card}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="ForecastGlyph" Text="—" FontSize="58" VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="1" Margin="16,0">
+                                    <TextBlock x:Name="ForecastTemp" Text="—" FontSize="34" FontWeight="Bold" />
+                                    <TextBlock x:Name="ForecastCondition" Text="" FontSize="15" />
+                                    <TextBlock x:Name="ForecastFeels" Text="" Foreground="{StaticResource Muted}" />
+                                    <TextBlock x:Name="ForecastCloud" Text="" Foreground="{StaticResource Muted}" FontSize="11" />
+                                </StackPanel>
+                                <Grid Grid.Column="2" Width="430">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="120" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition />
+                                    </Grid.RowDefinitions>
+                                    <TextBlock Grid.Row="0" Text="Wind" Foreground="{StaticResource Muted}" />
+                                    <TextBlock Grid.Row="0" Grid.Column="1" x:Name="DetailWind" Text="—" />
+                                    <TextBlock Grid.Row="1" Text="Humidity" Foreground="{StaticResource Muted}" />
+                                    <TextBlock Grid.Row="1" Grid.Column="1" x:Name="DetailHumidity" Text="—" />
+                                    <TextBlock Grid.Row="2" Text="Pressure" Foreground="{StaticResource Muted}" />
+                                    <TextBlock Grid.Row="2" Grid.Column="1" x:Name="DetailPressure" Text="—" />
+                                    <TextBlock Grid.Row="3" Text="Precipitation" Foreground="{StaticResource Muted}" />
+                                    <TextBlock Grid.Row="3" Grid.Column="1" x:Name="DetailPrecip" Text="—" />
+                                    <TextBlock Grid.Row="4" Text="UV" Foreground="{StaticResource Muted}" />
+                                    <TextBlock Grid.Row="4" Grid.Column="1" x:Name="DetailUv" Text="—" />
+                                    <TextBlock Grid.Row="5" Text="Visibility" Foreground="{StaticResource Muted}" />
+                                    <TextBlock Grid.Row="5" Grid.Column="1" x:Name="DetailVisibility" Text="—" />
+                                    <TextBlock Grid.Row="6" Text="Air quality" Foreground="{StaticResource Muted}" />
+                                    <TextBlock Grid.Row="6" Grid.Column="1" x:Name="DetailAqi" Text="—" />
+                                    <TextBlock Grid.Row="7" Text="Pollen" Foreground="{StaticResource Muted}" />
+                                    <TextBlock Grid.Row="7" Grid.Column="1" x:Name="DetailPollen" Text="—" />
+                                </Grid>
+                            </Grid>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}" Margin="0,10,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Weather sources" FontWeight="Bold" Margin="0,0,0,6" />
+                                <ItemsControl x:Name="SourceItems" ItemTemplate="{StaticResource SourceTemplate}" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="RadioCard" Style="{StaticResource Card}" Margin="0,10,0,0" Visibility="Collapsed">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,5">
+                                    <TextBlock Text="NOAA Weather Radio" FontWeight="Bold" />
+                                    <TextBlock x:Name="RadioStationText" Foreground="{StaticResource Accent}" Margin="10,0,0,0" FontSize="11" VerticalAlignment="Center" />
+                                </StackPanel>
+                                <TextBlock x:Name="RadioSummaryText" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <TextBlock x:Name="RadioSynopsisText" Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="11" Margin="0,2,0,5" />
+                                <ItemsControl x:Name="RadioPeriodItems" ItemTemplate="{StaticResource RadioPeriodTemplate}" />
+                                <ItemsControl x:Name="RadioAlertItems" ItemTemplate="{StaticResource AlertTemplate}" Margin="0,6,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}" Margin="0,10,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Next hours" FontWeight="Bold" Margin="0,0,0,8" />
+                                <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                    <ItemsControl x:Name="HourlyItems" ItemTemplate="{StaticResource HourTemplate}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <StackPanel Orientation="Horizontal" />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}" Margin="0,10,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Next 5 days" FontWeight="Bold" Margin="0,0,0,4" />
+                                <ItemsControl x:Name="DailyItems" ItemTemplate="{StaticResource DayTemplate}" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="AlertsCard" Style="{StaticResource Card}" Margin="0,10,0,0" Visibility="Collapsed">
+                            <StackPanel>
+                                <TextBlock Text="Weather alerts" FontWeight="Bold" Margin="0,0,0,6" />
+                                <ItemsControl x:Name="AlertItems" ItemTemplate="{StaticResource AlertTemplate}" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}" Margin="0,10,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Sun, moon and frost" FontWeight="Bold" Margin="0,0,0,4" />
+                                <TextBlock x:Name="SunMoonText" Text="—" />
+                                <TextBlock x:Name="FrostText" Text="—" Foreground="{StaticResource Muted}" />
+                                <TextBlock x:Name="ForecastFooter" Text="" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,6,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- NOWCAST -->
+            <TabItem Header="Nowcast">
+                <Grid Margin="0,8,0,0">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Border Style="{StaticResource Card}" Padding="12,8">
+                        <StackPanel>
+                            <TextBlock x:Name="NowcastSummary" Text="Analysing RainViewer radar…" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" />
+                            <TextBlock x:Name="NowcastDetail" Text="" Foreground="{StaticResource Muted}" FontSize="11" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+                    <Border Grid.Row="1" Background="#05080F" CornerRadius="10" BorderBrush="{StaticResource Line}" BorderThickness="1" Margin="0,8">
+                        <local:RadarMapView x:Name="RadarMap" />
+                    </Border>
+                    <StackPanel Grid.Row="2" Orientation="Horizontal">
+                        <TextBlock Text="Frame" VerticalAlignment="Center" Foreground="{StaticResource Muted}" />
+                        <Slider x:Name="FrameSlider" Width="360" Minimum="0" Maximum="0" TickFrequency="1" IsSnapToTickEnabled="True"
+                                ValueChanged="FrameSlider_ValueChanged" Margin="8,0" />
+                        <TextBlock x:Name="FrameLabel" Text="" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="11" />
+                        <Button Content="Refresh radar" Click="RefreshNowcast_Click" Margin="14,0,0,0" />
+                        <Button Content="Open RainViewer" Click="OpenRainViewer_Click" Margin="5,0,0,0" />
+                    </StackPanel>
+                </Grid>
+            </TabItem>
+        </TabControl>
+
+        <!-- Status -->
+        <Border Grid.Row="3" Background="{StaticResource Panel}" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="14,6">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="StatusText" Text="Starting…" Foreground="{StaticResource Muted}" FontSize="11" TextTrimming="CharacterEllipsis" />
+                <TextBlock Grid.Column="1" x:Name="ClockText" Text="" Foreground="{StaticResource Muted}" FontSize="11" FontFamily="Consolas" />
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

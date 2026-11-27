@@ -49,7 +49,7 @@ void HubClient::load()
     m_url = o["url"].toString(); m_name = o["name"].toString(); m_kind = o["kind"].toString(); m_fingerprint = o["fingerprint"].toString();
     m_spk = unb64u(o["serverPub"].toString().toLatin1());
     const QByteArray dsk = openAtRest(db->key(), "bfs3 device", QByteArray::fromBase64(o["deviceKey"].toString().toLatin1()));
-    if (dsk.size() != 32 || m_spk.size() != 32 || fingerprint(m_spk) != m_fingerprint) { m_lastError = QStringLiteral("stored hub keys do not open with this database key"); return; }
+    if (dsk.size() != 32 || m_spk.size() != 32 || Bfs3::fingerprint(m_spk) != m_fingerprint) { m_lastError = QStringLiteral("stored hub keys do not open with this database key"); return; }
     const QByteArray dpk = x25519Public(dsk), shared = x25519(dsk, m_spk);
     if (shared.isEmpty()) return;
     m_deviceId = deviceId(dpk);
@@ -111,8 +111,10 @@ void HubClient::request(const QByteArray &method, const QString &endpoint, const
         rep = m_nam.sendCustomRequest(r, method, sealed);
     }
     const QString did = m_deviceId; const QByteArray rk = m_rk;
-    connect(rep, &QNetworkReply::finished, this, [this, rep, reply, c, did, rk] {
+    QElapsedTimer rttTimer; rttTimer.start();
+    connect(rep, &QNetworkReply::finished, this, [this, rep, reply, c, did, rk, rttTimer] {
         rep->deleteLater();
+        const qint64 elapsedMs = rttTimer.elapsed();
         const int status = rep->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray raw = rep->readAll();
         if (status == 0) { reply(0, {}, rep->errorString()); return; }
@@ -126,6 +128,7 @@ void HubClient::request(const QByteArray &method, const QString &endpoint, const
         QByteArray plain; bool okN = false;
         const QByteArray nonce = unb64u(rn, &okN);
         if (rc.toULongLong() != c || !okN || !openResponse(rk, did, status, c, nonce, raw, &plain)) { reply(status, {}, QStringLiteral("the response failed authentication (not our hub?)")); return; }
+        m_lastRttMs = elapsedMs;
         if (status < 200 || status >= 300) {
             const QString e = QJsonDocument::fromJson(plain).object()["error"].toString();
             reply(status, plain, QStringLiteral("HTTP %1%2").arg(status).arg(e.isEmpty() ? QString() : QStringLiteral(": ") + e));
@@ -167,7 +170,7 @@ void HubClient::enroll(const QString &inviteText, const QString &nameIn, std::fu
         const int status = rep->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QJsonObject o = QJsonDocument::fromJson(rep->readAll()).object();
         if (status != 200) { done(false, {{"error", status == 0 ? rep->errorString() : QStringLiteral("hub: HTTP %1 %2").arg(status).arg(o["error"].toString())}}); return; }
-        const QString fp = fingerprint(inv.serverPub);
+        const QString fp = Bfs3::fingerprint(inv.serverPub);
         if (o["deviceId"].toString() != did || o["fingerprint"].toString() != fp
             || !constantTimeEqual(o["proof"].toString().toLower().toLatin1(), proof(rk, did).toLatin1())) {
             done(false, {{"error", "the hub's proof does not match the invite's key — NOT enrolled (wrong hub or tampered invite)"}}); return;
@@ -217,7 +220,7 @@ void HubClient::syncNow(std::function<void(bool, const QString &)> done)
     if (!m_busy) tick();
 }
 
-// A sync round when due (hub/syncMinutes, default 2), with back-off after failures
+// A sync round when due (hub/syncMinutes, default 2; 30 s for a field server), with back-off after failures
 void HubClient::tick()
 {
     auto finishWaiters = [this](bool ok, const QString &msg) { const auto w = m_waiters; m_waiters.clear(); for (const auto &f : w) f(ok, msg); };
@@ -236,7 +239,8 @@ void HubClient::tick()
         m_lastSync = QDateTime::currentDateTime(); m_lastOk = ok;
         if (ok) {
             m_failures = 0; m_lastResult = msg; m_lastError.clear();
-            m_nextSync = m_lastSync.addSecs(qBound(1, QSettings().value("hub/syncMinutes", 2).toInt(), 24 * 60) * 60);
+            const int cadenceSecs = Locator::fieldServerRole() ? 30 : qBound(1, QSettings().value("hub/syncMinutes", 2).toInt(), 24 * 60) * 60;
+            m_nextSync = m_lastSync.addSecs(cadenceSecs);
             emit m_loc->scanUpdated();
             QTimer::singleShot(200, this, [this] { heartbeat(); jobs(); });   // fresh data: the jobs it unlocked
         } else {
@@ -294,9 +298,12 @@ QJsonObject HubClient::capabilities()
         if (gpu == QLatin1String("nvidia") || gpu == QLatin1String("amd")) break;
     }
     const bool compute = QSettings().value("hub/compute", true).toBool();
+    const QString role = Locator::hubRole() ? QStringLiteral("hub")
+                       : Locator::fieldServerRole() ? QStringLiteral("field_server")
+                       : qEnvironmentVariableIsSet("BEACONFIX_NODE") ? QStringLiteral("node") : QStringLiteral("desktop");
     return {{"compute", compute ? QThread::idealThreadCount() : 0}, {"gpu", gpu.isEmpty() ? QJsonValue(false) : QJsonValue(gpu)}, {"wifiScan", wifi},
             {"rtt", false}, {"mobile", false}, {"tensor", false}, {"version", QStringLiteral(BEACONFIX_VERSION)},
-            {"jobs", compute ? QJsonArray{QStringLiteral("refit")} : QJsonArray()}, {"role", Locator::hubRole() ? "hub" : qEnvironmentVariableIsSet("BEACONFIX_NODE") ? "node" : "desktop"},
+            {"jobs", compute ? QJsonArray{QStringLiteral("refit")} : QJsonArray()}, {"role", role}, {"relay", true},
             {"estimator", Estimator::kVersion}};
 }
 
@@ -345,7 +352,7 @@ void HubClient::jobs()
                     [this, n = int(leased.size()), max, slice](int, const QByteArray &plain, const QString &error) {
                 *slice = nullptr;                              // break the self-reference
                 m_jobBusy = false;
-                if (!error.isEmpty()) { m_lastError = QStringLiteral("job results: ") + error; emit changed(); return; }
+                if (!error.isEmpty()) { m_jobBusy = false; m_lastError = QStringLiteral("job results: ") + error; emit changed(); return; }
                 const int accepted = QJsonDocument::fromJson(plain).object()["accepted"].toInt();
                 m_jobsDone += accepted; m_jobsFailed += n - accepted;
                 emit changed();
@@ -359,7 +366,11 @@ void HubClient::jobs()
 QJsonObject HubClient::statusJson() const
 {
     auto iso = [](const QDateTime &t) { return t.isValid() ? QJsonValue(t.toString(Qt::ISODate)) : QJsonValue(); };
+    const QString role = Locator::hubRole() ? QStringLiteral("hub")
+                       : Locator::fieldServerRole() ? QStringLiteral("field_server")
+                       : qEnvironmentVariableIsSet("BEACONFIX_NODE") ? QStringLiteral("node") : QStringLiteral("desktop");
     return {{"enrolled", enrolled()}, {"url", m_url}, {"fingerprint", m_fingerprint}, {"deviceId", m_deviceId}, {"name", m_name}, {"kind", m_kind},
+            {"role", role}, {"relay", true}, {"rttMs", double(m_lastRttMs)},
             {"counter", double(m_counter)}, {"busy", m_busy}, {"lastSync", iso(m_lastSync)}, {"lastOk", m_lastOk}, {"lastResult", m_lastResult},
             {"lastError", m_lastError}, {"nextSync", iso(m_nextSync)}, {"failures", m_failures}, {"lastPositionSent", iso(m_lastPublish)},
             {"jobsDone", m_jobsDone}, {"jobsFailed", m_jobsFailed}, {"lastJobs", iso(m_lastJobs)}, {"compute", QSettings().value("hub/compute", true).toBool()}};

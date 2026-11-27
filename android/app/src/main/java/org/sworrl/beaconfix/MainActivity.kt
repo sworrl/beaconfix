@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
             // a sighting notification (docs/SIGHTINGS.md §6): beaconfix://sighting/<uid> · the list: beaconfix://sightings
             "sighting" -> return args.copy(action = "sighting", sightingUid = data.path.orEmpty().trimStart('/').ifEmpty { null })
             "sightings" -> return args.copy(action = "sightings")
+            "weather" -> return args.copy(action = "weather")
             "map" -> return focusOn(IncomingLink.parse(data.toString()), args)
         }
         if (i.action == Intent.ACTION_SEND && args.file == null && (i.type ?: "text/plain").startsWith("text/")) {

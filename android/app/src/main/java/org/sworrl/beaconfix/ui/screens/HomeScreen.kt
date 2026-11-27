@@ -6,8 +6,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -17,14 +19,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.window.core.layout.WindowWidthSizeClass
 import org.sworrl.beaconfix.ui.Chip
 import org.sworrl.beaconfix.ui.EmptyState
 import org.sworrl.beaconfix.ui.Emergency
@@ -32,6 +37,7 @@ import org.sworrl.beaconfix.ui.InfoCard
 import org.sworrl.beaconfix.ui.KeyValue
 import org.sworrl.beaconfix.ui.Permissions
 import org.sworrl.beaconfix.ui.SystemHealthCard
+import org.sworrl.beaconfix.ui.Units
 import org.sworrl.beaconfix.ui.help.HomeHelpCard
 import org.sworrl.beaconfix.ui.hasRanging
 import org.sworrl.beaconfix.ui.ranging
@@ -43,27 +49,42 @@ import org.sworrl.beaconfix.ui.theme.Cyan
 import org.sworrl.beaconfix.ui.theme.Gold
 import org.sworrl.beaconfix.ui.theme.Green
 import org.sworrl.beaconfix.ui.theme.Magenta
+import org.sworrl.beaconfix.ui.theme.Red
 import org.sworrl.beaconfix.ui.theme.Slate
 import org.sworrl.beaconfix.ui.vm.HomeViewModel
 import org.sworrl.beaconfix.ui.vm.LiveViewModel
+import org.sworrl.beaconfix.weather.WeatherMath
+import org.sworrl.beaconfix.weather.WeatherUiState
+import org.sworrl.beaconfix.weather.WeatherViewModel
 import org.sworrl.beaconfix.widget.WidgetUpdater
 
 @Composable
-fun HomeScreen(onPair: () -> Unit, onIdentity: () -> Unit = {}, onHelp: () -> Unit = {}, onMap: () -> Unit = {}, vm: HomeViewModel = hiltViewModel(), live: LiveViewModel = hiltViewModel()) {
+fun HomeScreen(
+    onPair: () -> Unit,
+    onIdentity: () -> Unit = {},
+    onHelp: () -> Unit = {},
+    onMap: () -> Unit = {},
+    onWeather: () -> Unit = {},
+    vm: HomeViewModel = hiltViewModel(),
+    live: LiveViewModel = hiltViewModel(),
+    weatherVm: WeatherViewModel = hiltViewModel()
+) {
     val ui by vm.ui.collectAsStateWithLifecycle(); val views by live.views.collectAsStateWithLifecycle(); val phone by live.phone.collectAsStateWithLifecycle()
     val refreshing by live.refreshing.collectAsStateWithLifecycle()
+    val weatherUi by weatherVm.ui.collectAsStateWithLifecycle()
+    val imperial by Units.state.collectAsStateWithLifecycle()
+    val expanded = currentWindowAdaptiveInfo().windowSizeClass.windowWidthSizeClass == WindowWidthSizeClass.EXPANDED
     val ctx = LocalContext.current
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r -> if (r.values.all { it }) vm.toggleCollector(true) }
     val askRanging = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { live.ranging.foreground(true) }
     val ranges by live.ranges.collectAsStateWithLifecycle()
     DisposableEffect(Unit) { live.stream(true); onDispose { live.stream(false) } }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) { Text("BeaconFix", style = MaterialTheme.typography.headlineMedium); Text("Wi-Fi beacons, mapped as you move", color = Slate) }
-            TextButton(onClick = { live.refresh() }) { Text(if (refreshing) "…" else "↻") }
-        }
+
+    @Composable
+    fun primaryCards() {
         SystemHealthCard(compact = true)
         HomeHelpCard(onOpen = onHelp)
+        HomeWeatherGlanceCard(ui = weatherUi, imperial = imperial, onOpen = onWeather, onRefresh = { weatherVm.refresh(true) })
         RvCard(onMap = onMap)
 
         // ── this phone ──────────────────────────────────────────────────
@@ -88,7 +109,10 @@ fun HomeScreen(onPair: () -> Unit, onIdentity: () -> Unit = {}, onHelp: () -> Un
                 Switch(checked = ui.collectorOn, onCheckedChange = { on -> if (on && !Permissions.hasForeground(ctx)) ask.launch(Permissions.foreground()) else vm.toggleCollector(on) })
             }
         }
+    }
 
+    @Composable
+    fun secondaryCards() {
         // ── each connected desktop ──────────────────────────────────────
         if (views.isEmpty()) InfoCard("Desktops") { EmptyState("🖥", "No PC linked", "Link this phone to BeaconFix on your PC: scan the QR it shows, or pick it on this network. Nothing to type.", "Link a PC") { onPair() } }
         for (v in views) InfoCard(v.desktop.name.ifEmpty { v.desktop.hostname }) {
@@ -141,6 +165,78 @@ fun HomeScreen(onPair: () -> Unit, onIdentity: () -> Unit = {}, onHelp: () -> Un
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { OutlinedButton(onClick = onPair) { Text("Link a PC") }; OutlinedButton(onClick = onIdentity) { Text("Identity") } }
         }
         CurrentWifiCard()
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) { Text("BeaconFix", style = MaterialTheme.typography.headlineMedium); Text("Wi-Fi beacons, mapped as you move", color = Slate) }
+            TextButton(onClick = { live.refresh(); weatherVm.refresh(true) }) { Text(if (refreshing || weatherUi.loading) "…" else "↻") }
+        }
+        if (expanded) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.weight(1f)) { primaryCards() }
+                Column(Modifier.weight(1f)) { secondaryCards() }
+            }
+        } else {
+            primaryCards()
+            secondaryCards()
+        }
+    }
+}
+
+@Composable
+private fun HomeWeatherGlanceCard(
+    ui: WeatherUiState,
+    imperial: Boolean,
+    onOpen: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    val report = ui.report
+    InfoCard("Weather & Freeze") {
+        if (report == null) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(if (ui.loading) "Loading forecast…" else ui.error.ifBlank { "Waiting for location fix" }, color = Slate, modifier = Modifier.weight(1f))
+                OutlinedButton(onClick = onOpen) { Text("Open") }
+            }
+        } else {
+            val cur = report.current
+            val today = report.daily.firstOrNull()
+            val loC = today?.loC ?: (cur.tempC - 4.0)
+            val hiC = today?.hiC ?: (cur.tempC + 4.0)
+            val tempF = WeatherMath.cToF(cur.tempC)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = WeatherMath.formatTemp(cur.tempC, imperial),
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = tempColor(tempF)
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(cur.condition, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "${WeatherMath.formatWind(cur.windKmh, imperial)} ${WeatherMath.windCompass(cur.windDeg)} · ${cur.rh}% RH",
+                        color = Slate,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                if (report.freeze.hasFreeze) {
+                    Chip(
+                        if (report.freeze.hardFreeze) "HARD FREEZE" else "FREEZE",
+                        if (report.freeze.hardFreeze) Red else Cyan
+                    )
+                }
+            }
+            ThermalRangeBar(curC = cur.tempC, loC = loC, hiC = hiC, imperial = imperial)
+            Spacer(Modifier.height(2.dp))
+            SolarProgressBar(sunMoon = report.sunMoon, clock24 = ui.clock24)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("${report.provider} · ${ago(report.fetchedAtMs)}", color = Slate, style = MaterialTheme.typography.labelSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onRefresh) { Text("Refresh") }
+                    OutlinedButton(onClick = onOpen) { Text("Forecast & Radar") }
+                }
+            }
+        }
     }
 }
 

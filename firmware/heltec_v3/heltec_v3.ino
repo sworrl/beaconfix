@@ -120,6 +120,15 @@ void BleAdvertisedCallbacksImpl::onResult(const NimBLEAdvertisedDevice* dev) {
             isTracker = true;
         }
     }
+    if (!isTracker) {
+        uint16_t app = dev->haveAppearance() ? dev->getAppearance() : 0;
+        uint16_t svc16 = (dev->haveServiceUUID() && dev->getServiceUUID().bitSize() == 16) ? dev->getServiceUUID().asUint16() : 0;
+        const char* gattKind = RfAuditEngine::classifyBleGattDevice(app, svc16, tag.name);
+        if (gattKind && (strcmp(gattKind, "findmy") == 0 || strcmp(gattKind, "fast_pair") == 0 || strcmp(gattKind, "exposure_notif") == 0)) {
+            strncpy(tag.kind, gattKind, sizeof(tag.kind) - 1);
+            isTracker = true;
+        }
+    }
 
     if (isTracker) {
         int len = mfg.length();
@@ -866,6 +875,43 @@ void handleCommand(const String& cmdLine) {
     } else if (cmd.equalsIgnoreCase("page") || cmd.equalsIgnoreCase("page next")) {
         DisplayOled::instance().nextPage();
         SPRINTF("{\"type\":\"ack\",\"page\":%u}\n", DisplayOled::instance().getCurrentPage());
+    } else if (cmd.startsWith("BW16,")) {
+        bool ok = RfAuditEngine::instance().ingestBw16ScanLine(cmd.c_str());
+        SPRINTF("{\"type\":\"ack\",\"bw16_ingest\":%s,\"frames\":%lu}\n",
+                ok ? "true" : "false", (unsigned long)RfAuditEngine::instance().getBw16Frames());
+    } else if (cmd.equalsIgnoreCase("bw16") || cmd.equalsIgnoreCase("bw16 status")) {
+        SPRINTF("{\"type\":\"bw16_status\",\"active\":%s,\"frames\":%lu,\"chipset\":\"RTL8720DN\"}\n",
+                RfAuditEngine::instance().isBw16Active() ? "true" : "false",
+                (unsigned long)RfAuditEngine::instance().getBw16Frames());
+    } else if (cmd.equalsIgnoreCase("rf audit") || cmd.equalsIgnoreCase("rf status")) {
+        const ApAuditRecord* aps = RfAuditEngine::instance().getApTable();
+        SPRINTLN("{\"type\":\"rf_audit_begin\"}");
+        for (size_t i = 0; i < RfAuditEngine::MAX_APS; i++) {
+            if (!aps[i].used) continue;
+            char bStr[18], serStr[16];
+            WifiMonitor::formatMac(aps[i].bssid, bStr);
+            RfAuditEngine::mintSerial("AP", aps[i].bssid, serStr, sizeof(serStr));
+            SPRINTF("{\"type\":\"rf_ap\",\"serial\":\"%s\",\"bssid\":\"%s\",\"ssid\":\"%s\",\"ch\":%u,\"sec\":\"%s\",\"pmf\":%u,\"wps\":%u,\"score\":%.1f,\"stars\":%u,\"stab\":%.0f,\"snr\":%.1f,\"dist_m\":%.1f,\"vendor\":\"%s\",\"uplink\":%s}\n",
+                    serStr, bStr, aps[i].ssid, aps[i].channel, RfAuditEngine::securityToStr(aps[i].security),
+                    aps[i].pmf, aps[i].wps, aps[i].smoothedScore, aps[i].starRating,
+                    aps[i].stabilityScore, aps[i].snrDb, aps[i].distanceM,
+                    RfAuditEngine::lookupVendor(aps[i].bssid),
+                    RfAuditEngine::instance().isProtectedUplink(aps[i].bssid) ? "true" : "false");
+        }
+        SPRINTLN("{\"type\":\"rf_audit_end\"}");
+    } else if (cmd.equalsIgnoreCase("rf eapol")) {
+        const HandshakeAuditRecord* hss = RfAuditEngine::instance().getHandshakeTable();
+        SPRINTF("{\"type\":\"rf_eapol_summary\",\"total_eapol_frames\":%lu}\n",
+                (unsigned long)RfAuditEngine::instance().getTotalEapolFrames());
+        for (size_t i = 0; i < RfAuditEngine::MAX_HANDSHAKES; i++) {
+            if (!hss[i].used) continue;
+            char bStr[18], sStr[18], serStr[16];
+            WifiMonitor::formatMac(hss[i].bssid, bStr);
+            WifiMonitor::formatMac(hss[i].staMac, sStr);
+            RfAuditEngine::mintSerial("HS", hss[i].bssid, serStr, sizeof(serStr));
+            SPRINTF("{\"type\":\"rf_eapol\",\"serial\":\"%s\",\"bssid\":\"%s\",\"sta\":\"%s\",\"ch\":%u,\"rssi\":%d,\"mask\":%u,\"quality\":%u}\n",
+                    serStr, bStr, sStr, hss[i].channel, hss[i].rssi, hss[i].msgMask, hss[i].qualityScore);
+        }
     } else if (cmd.equalsIgnoreCase("reboot")) {
         SPRINTLN("{\"type\":\"ack\",\"action\":\"rebooting\"}");
         delay(100);
@@ -1088,6 +1134,10 @@ void loop() {
                 break;
             case CAT_BEACON:
                 Telemetry::instance().emitBeacon(frame);
+                break;
+            case CAT_EAPOL:
+                Telemetry::instance().emitHandshake(frame);
+                LedPatterns::instance().triggerDetection(false);
                 break;
             case CAT_DEAUTH:
             case CAT_DISASSOC:

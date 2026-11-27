@@ -212,6 +212,11 @@ struct MeshNodeInfo {
     bool      isUsb = false;                  // Directly attached to host USB
     QString   usbPort;                        // Local serial port (e.g. "/dev/ttyUSB0")
     QString   transport = QStringLiteral("mesh"); // "usb", "mesh", "usb_mesh_dual", "ble"
+    // RF audit (firmware RfAuditEngine, "rf audit" command)
+    bool      auditActive = false;            // rf_audit_begin seen, rf_audit_end not yet
+    int       auditAps = 0;                   // APs in the latest rf audit report
+    int       auditEapol = 0;                 // EAPOL handshakes captured (rf eapol)
+    QDateTime lastAudit;                      // when the last rf audit report arrived
     // No-battery boards report batt_pct 0 and a floating ~0.3 V; mesh-relayed telemetry carries no batt_state
     bool hasBattery() const {
         if (battState == QLatin1String("no_battery") || battState == QLatin1String("absent")) return false;
@@ -260,6 +265,9 @@ class Notifier;
 class PlateWatch;
 class OsIntegration;
 
+// macOS: Qt defaults to SecureTransport (TLS 1.2 at most); switch to the bundled OpenSSL when it loads. No-op elsewhere.
+void preferOpenSslTls();
+
 class Locator : public QObject {
     Q_OBJECT
     Q_CLASSINFO("D-Bus Interface", "org.sworrl.BeaconFix")
@@ -291,6 +299,10 @@ public:
     // notifications, no OS integration. Set before construction.
     static void setHeadless(bool on);
     static bool headless();
+    // A field server (beaconfix --node --field-server or BEACONFIX_FIELD_SERVER=1): full-time (best-effort) heavy
+    // store-and-forward relay for small data nodes (phones, ESP32s, Heltecs, agents) upward to the main hub on korva.
+    static void setFieldServerRole(bool on);
+    static bool fieldServerRole();
     static QString deviceName();                         // what this host calls itself in synced rows (the hostname)
 
     bool    valid()     const { return m_fix.valid; }
@@ -480,6 +492,11 @@ public:
     int     ingestObservations(const QJsonArray &observations, const QString &device, QString *error = nullptr);
     int     mergePeerAps(const QJsonArray &aps, const QString &device);
     int     appendPeerFixes(const QJsonArray &fixes, const QString &device);
+    int     ingestNetworkAuditReport(const QJsonObject &report, const QString &device = QString(), bool forceRecord = false, QJsonArray *alertsOut = nullptr);
+    int     ingestNetworkAudits(const QJsonArray &rows, const QString &device, QJsonArray *alertsOut = nullptr);
+    QJsonArray networkAudits(qint64 sinceMs = 0, int limit = 200, const QString &ssid = QString()) const;
+    QJsonArray latestNetworkAuditsBySsid() const;
+    QJsonArray networkAuditsByPskFingerprint(const QString &fingerprint, int limit = 50) const;
     void    queueRefit(const QString &bssid);
     // Anchors (docs/RANGING.md §4): surveyed transmitters / places
     QList<BfAnchor> anchors() const { return m_anchors; }
@@ -533,10 +550,12 @@ public:
     void    noteDeviceSeen(const QString &device, const QString &kind = QString());
     int     refitCount() const;                          // records with a valid fit of our own
     // Sync with another BeaconFix (a laptop feeding the RV desktop, or the other way round)
-    struct SyncPeer { QString url, token, name; int minutes = 15; QDateTime last; QString lastResult; bool ok = false; };
+    struct SyncPeer { QString url, token, name; int minutes = 15; QDateTime last; QString lastResult; bool ok = false; qint64 rttMs = -1; QString role; };
     QList<SyncPeer> syncPeers() const { return m_syncPeers; }
     void    setSyncPeers(const QList<SyncPeer> &peers);
     bool    syncBusy() const { return m_syncBusy; }
+    void    scheduleUpwardRelay();                       // coalesced immediate store-and-forward flush to fastest upward neighbor / hub
+    QJsonObject relayStatusJson() const;                 // role, upward neighbors ranked by RTT, cursors, downstream nodes
     // One push/pull round over any transport — the LAN API with a token (syncStep) or the hub over BFS3 (hubclient.h):
     // POST db/sync with our own rows after the "pushed" cursor, then GET db/changes after "pulled" (kv sync:<key>:…),
     // merged here. done(ok, message, http status of the failing step or 0).
@@ -665,6 +684,7 @@ signals:
     void peersChanged();                            // mDNS: the list of BeaconFix devices on this network changed
     void importProgress(const QString &json);       // {"file","percent","stage"} while an import runs, then {"done":true,"summary":{…}}
     void deviceApproved(const QString &name);
+    void networkAuditsUpdated(const QJsonArray &alerts);
 
 private:
     void tryStarlink();
@@ -914,6 +934,12 @@ private:
     QTimer m_calibrateTimer;
     QList<SyncPeer> m_syncPeers;
     QTimer m_syncTimer;
+    QTimer m_relayFlushTimer;
+    QHash<QString, qint64> m_meshDetLast;
+    // ESP32 RF audit: per-sender (UDP source) accumulation of rf_ap rows until rf_audit_end
+    QHash<QString, QJsonArray> m_nodeAuditBuf;
+    QHash<QString, QDateTime> m_nodeAuditStart;
+    QString nodeNameForSender(const QHostAddress &sender) const;
     bool m_syncBusy = false;
     int  m_syncCursorPeer = -1;
     Fix m_homeFix;                      // last precise fix taken while a home AP was heard

@@ -1,0 +1,70 @@
+{
+  "$schema": "https://taskbarwidgets.dev/schemas/layout-v1.schema.json",
+  "type": "card",
+  "width": 214,
+  "height": 44,
+  "padding": { "left": 8, "top": 5, "right": 8, "bottom": 5 },
+  "radius": 7,
+  "backgroundColor": "#00000000",
+  "children": [
+    {
+      "type": "row",
+      "width": 198,
+      "height": 34,
+      "gap": 8,
+      "verticalAlignment": "center",
+      "children": [
+        {
+          "type": "image",
+          "source": { "bind": "data.weatherIcon", "fallback": "assets/weather/Sunny.png" },
+          "width": 30,
+          "height": 30,
+          "stretch": "uniform"
+        },
+        {
+          "type": "column",
+          "width": 160,
+          "height": 34,
+          "gap": 0,
+          "children": [
+            {
+              "type": "row",
+              "width": 160,
+              "height": 18,
+              "gap": 6,
+              "verticalAlignment": "center",
+              "children": [
+                {
+                  "type": "text",
+                  "bind": "data.temp",
+                  "fontSize": 13.5,
+                  "fontWeight": "bold",
+                  "color": { "bind": "data.tempColor", "fallback": "#FFFFFFFF" }
+                },
+                {
+                  "type": "text",
+                  "bind": "data.condition",
+                  "width": 116,
+                  "height": 17,
+                  "fontSize": 11.5,
+                  "fontWeight": "semibold",
+                  "trimming": "characterEllipsis",
+                  "color": "#FFF1F5F9"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "bind": "data.compactSub",
+              "width": 160,
+              "height": 15,
+              "fontSize": 10,
+              "trimming": "characterEllipsis",
+              "color": "#FFD6DFEB"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

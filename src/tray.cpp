@@ -13,6 +13,7 @@
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QJsonObject>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QUrl>
 #include <QPainter>
@@ -122,6 +123,59 @@ Tray::Tray(Locator *loc, QObject *parent) : QObject(parent), m_loc(loc)
     m_meshMenu = m_menu.addMenu(QIcon::fromTheme(QStringLiteral("network-wireless")), QStringLiteral("Mesh Network"));
     m_meshMenu->menuAction()->setVisible(false);
 
+    // ── Gattrose-NG RF Security Lab & Active Auditor Node Tray Menu ──
+    m_rfLabMenu = m_menu.addMenu(QIcon::fromTheme(QStringLiteral("security-high")), QStringLiteral("🛡️ Gattrose-NG RF Security Lab"));
+    QAction *rfRunFullAct = m_rfLabMenu->addAction(QIcon::fromTheme(QStringLiteral("security-high")), QStringLiteral("⚡ Run 9-Stage Full Audit Pipeline"));
+    connect(rfRunFullAct, &QAction::triggered, this, [this] {
+        m_icon.showMessage(QStringLiteral("Gattrose-NG RF Security Lab"),
+                           QStringLiteral("Starting 9-Stage Authorized Audit Pipeline (Scan → Prioritize → Audit MAC #1 → Join MAC #2 → Client MD/PDF)…"),
+                           QSystemTrayIcon::Information, 4000);
+        emit runRfAuditRequested(false);
+    });
+    QAction *rfRunPassAct = m_rfLabMenu->addAction(QIcon::fromTheme(QStringLiteral("network-wireless")), QStringLiteral("📡 Run Quick Passive Scan"));
+    connect(rfRunPassAct, &QAction::triggered, this, [this] { emit runRfAuditRequested(true); });
+    QAction *rfOpenWinAct = m_rfLabMenu->addAction(QIcon::fromTheme(QStringLiteral("window")), QStringLiteral("🔬 Open RF Security Lab Dashboard"));
+    connect(rfOpenWinAct, &QAction::triggered, this, &Tray::openRfLabRequested);
+
+    m_rfLabMenu->addSeparator();
+    QMenu *nodeMenu = m_rfLabMenu->addMenu(QIcon::fromTheme(QStringLiteral("network-card")), QStringLiteral("📡 Active Auditor Node (Monitor Mode)"));
+    m_auditorNodeGroup = new QActionGroup(this);
+    m_auditorNodeGroup->setExclusive(true);
+    const std::pair<const char *, const char *> auditorNodes[] = {
+        {"auto", "🤖 Auto Multi-Radio Orchestrator"},
+        {"ax210", "🦅 Intel AX210 Wi-Fi 6E [wlp1s0 / mon0]"},
+        {"rt3070", "🎯 Ralink RT3070 Dedicated Auditor [wlx0024 / mon1]"},
+        {"macos_corewlan", "🍎 macOS CoreWLAN + en1/en0 Dual-Band"},
+        {"esp32_mesh", "🕸️ ESP32-WROOM-32D + BW16 Mesh"}
+    };
+    const QString curNode = QSettings().value(QStringLiteral("rfLab/activeAuditorNode"), QStringLiteral("auto")).toString();
+    for (const auto &nd : auditorNodes) {
+        const QString nid = QString::fromLatin1(nd.first);
+        QAction *na = nodeMenu->addAction(QString::fromUtf8(nd.second));
+        na->setCheckable(true);
+        na->setData(nid);
+        if (nid == curNode) na->setChecked(true);
+        m_auditorNodeGroup->addAction(na);
+        connect(na, &QAction::triggered, this, [this, nid] {
+            QSettings().setValue(QStringLiteral("rfLab/activeAuditorNode"), nid);
+            emit activeAuditorNodeRequested(nid);
+        });
+    }
+
+    m_idempotentLoopAct = m_rfLabMenu->addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), QStringLiteral("🔁 Idempotent Auto-Repeat Loop (Every 2 min)"));
+    m_idempotentLoopAct->setCheckable(true);
+    m_idempotentLoopAct->setChecked(QSettings().value(QStringLiteral("rfLab/idempotentLoop"), false).toBool());
+    connect(m_idempotentLoopAct, &QAction::toggled, this, [this](bool on) {
+        QSettings().setValue(QStringLiteral("rfLab/idempotentLoop"), on);
+        emit idempotentLoopToggled(on);
+    });
+
+    m_rfLabMenu->addSeparator();
+    QAction *pdfAct = m_rfLabMenu->addAction(QIcon::fromTheme(QStringLiteral("application-pdf")), QStringLiteral("📄 Open Client Deliverable (.PDF Report)"));
+    connect(pdfAct, &QAction::triggered, this, [this] { emit openDeliverableRequested(true); });
+    QAction *mdAct = m_rfLabMenu->addAction(QIcon::fromTheme(QStringLiteral("text-markdown")), QStringLiteral("📝 Open Client Deliverable (.MD Report)"));
+    connect(mdAct, &QAction::triggered, this, [this] { emit openDeliverableRequested(false); });
+
     m_intervalMenu = m_menu.addMenu(QIcon::fromTheme(QStringLiteral("chronometer")), QStringLiteral("Check every"));
     auto *grp = new QActionGroup(this);
     for (int m : {5, 10, 15, 30, 60}) {
@@ -201,6 +255,19 @@ void Tray::rebuild()
     m_shareMenu->setEnabled(f.valid);
     m_refreshAct->setEnabled(!m_loc->busy());
     for (QAction *a : m_intervalMenu->actions()) a->setChecked(a->data().toInt() == m_loc->intervalMinutes());
+    if (m_auditorNodeGroup) {
+        const QString curNode = QSettings().value(QStringLiteral("rfLab/activeAuditorNode"), QStringLiteral("auto")).toString();
+        for (QAction *a : m_auditorNodeGroup->actions())
+            a->setChecked(a->data().toString() == curNode);
+    }
+    if (m_idempotentLoopAct) {
+        const bool loopOn = QSettings().value(QStringLiteral("rfLab/idempotentLoop"), false).toBool();
+        if (m_idempotentLoopAct->isChecked() != loopOn) {
+            m_idempotentLoopAct->blockSignals(true);
+            m_idempotentLoopAct->setChecked(loopOn);
+            m_idempotentLoopAct->blockSignals(false);
+        }
+    }
 
     const QColor dot = f.source == QLatin1String("starlink") ? QColor(0x6c, 0xff, 0x8a)
                      : f.source == QLatin1String("wifi")     ? QColor(0x35, 0xd6, 0xff)

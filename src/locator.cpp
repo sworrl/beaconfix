@@ -1,4 +1,5 @@
 #include "locator.h"
+#include <QSslSocket>
 #include "platewatch.h"
 #include <QDesktopServices>
 #include "hubclient.h"
@@ -155,6 +156,11 @@ QJsonObject MeshNodeInfo::toJson() const
     o[QStringLiteral("hardware")] = hardware;
     o[QStringLiteral("hasBattery")] = hasBattery();
     o[QStringLiteral("link")] = linkText();
+    o[QStringLiteral("auditActive")] = auditActive;
+    o[QStringLiteral("auditAps")] = auditAps;
+    o[QStringLiteral("auditEapol")] = auditEapol;
+    if (lastAudit.isValid())
+        o[QStringLiteral("lastAudit")] = lastAudit.toUTC().toString(Qt::ISODate);
     o[QStringLiteral("battMv")] = battMv;
     o[QStringLiteral("battPct")] = battPct;
     o[QStringLiteral("battMah")] = battMah;
@@ -206,11 +212,13 @@ static QString scanCellKey(double lat, double lon, int *ky = nullptr)
 static QString scanBucket(double lat, double lon) { return QStringLiteral("%1:%2").arg(qFloor(lat * 100)).arg(qFloor(lon * 100)); }
 
 
-static bool s_hubRole = false, s_headless = false;
+static bool s_hubRole = false, s_headless = false, s_fieldServerRole = false;
 void Locator::setHubRole(bool on) { s_hubRole = on; }
 bool Locator::hubRole() { return s_hubRole; }
 void Locator::setHeadless(bool on) { s_headless = on; }
 bool Locator::headless() { return s_headless; }
+void Locator::setFieldServerRole(bool on) { s_fieldServerRole = on; }
+bool Locator::fieldServerRole() { return s_fieldServerRole || qEnvironmentVariable("BEACONFIX_FIELD_SERVER") == QLatin1String("1") || (s_headless && qEnvironmentVariable("BEACONFIX_NODE_API") == QLatin1String("1")); }
 
 Locator::Locator(bool standalone, QObject *parent) : QObject(parent), m_standalone(standalone)
 {
@@ -308,7 +316,27 @@ Locator::Locator(bool standalone, QObject *parent) : QObject(parent), m_standalo
             if (on != d.online) { d.online = on; if (d.time.isValid()) { BeaconEvent ev; ev.type = on ? QStringLiteral("device_online") : QStringLiteral("device_offline"); ev.text = QStringLiteral("%1 is %2").arg(d.device, on ? QStringLiteral("online") : QStringLiteral("offline")); ev.extra = QJsonObject{{"device", d.device}}; logEvent(ev); } }
         }
     });
-    if (!m_standalone) m_deviceTimer.start();
+    if (!m_standalone) {
+        m_deviceTimer.start();
+        connect(this, &Locator::scanUpdated, this, [this] {
+            QFile lf(QStringLiteral("/tmp/beaconfix-live-state.json"));
+            if (lf.open(QIODevice::WriteOnly | QIODevice::Truncate)) lf.write(StateJson().toUtf8());
+        });
+        auto *cmdTimer = new QTimer(this);
+        cmdTimer->setInterval(1000);
+        connect(cmdTimer, &QTimer::timeout, this, [this] {
+            QFile cf(QStringLiteral("/tmp/beaconfix-cmd.txt"));
+            if (cf.exists() && cf.open(QIODevice::ReadOnly)) {
+                const QString cmd = QString::fromUtf8(cf.readAll()).trimmed().toLower();
+                cf.close();
+                cf.remove();
+                if (cmd == QLatin1String("refresh")) Refresh();
+                else if (cmd == QLatin1String("show")) emit showWindowRequested();
+                else if (cmd == QLatin1String("newtrip")) StartTrip();
+            }
+        });
+        cmdTimer->start();
+    }
     m_identity->load(m_db->key());
     connect(m_identity, &Identity::changed, this, [this] { if (m_api) emit scanUpdated(); });
     m_os = new OsIntegration(this, this);
@@ -329,6 +357,20 @@ Locator::Locator(bool standalone, QObject *parent) : QObject(parent), m_standalo
     if (m_dbUsable && m_db->isEmpty() && anyJson) migrateJsonToDb();
     else if (m_db->isOpen()) loadFromDb();
     loadAnchors();
+    if (const BfAnchor *sa = siteAnchor()) {
+        m_history.erase(std::remove_if(m_history.begin(), m_history.end(), [sa](const Fix &fx) {
+            return fx.source == QLatin1String("ip") && fx.accuracy >= 10000 && distanceM(fx.lat, fx.lon, sa->lat, sa->lon) > 5000;
+        }), m_history.end());
+        if (!m_fix.valid || m_fix.source == QLatin1String("ip") || m_fix.place.isEmpty()) {
+            Fix sf = siteFix();
+            if (sf.valid) {
+                m_fix = sf;
+                m_last = sf;
+                m_onSite = true;
+                saveState();
+            }
+        }
+    }
     // The estimator's state (docs/GRADING.md): device offsets, calibration, the cells we scanned from
     if (m_db->isOpen()) {
         const QJsonObject offs = QJsonDocument::fromJson(m_db->kv(QStringLiteral("device_offsets")).toUtf8()).object();
@@ -357,19 +399,51 @@ Locator::Locator(bool standalone, QObject *parent) : QObject(parent), m_standalo
     // Position refinement: beacons with new samples are refit in a batch, not on every scan
     m_refitTimer.setSingleShot(true); m_refitTimer.setInterval(10000);
     connect(&m_refitTimer, &QTimer::timeout, this, &Locator::refitQueued);
-    // Sync with other BeaconFix instances (a laptop, the phone's desktop) on a timer
+    // Sync with other BeaconFix instances (a laptop, the phone's desktop, or a field server) on a timer
     loadSyncPeers();
-    m_syncTimer.setInterval(60000);
+    m_syncTimer.setInterval(30000);
     connect(&m_syncTimer, &QTimer::timeout, this, [this] {
         if (m_standalone || m_syncBusy) return;
         const QDateTime now = QDateTime::currentDateTime();
+        int bestIdx = -1;
+        qint64 bestRtt = std::numeric_limits<qint64>::max();
         for (int i = 0; i < m_syncPeers.size(); ++i) {
             const SyncPeer &pr = m_syncPeers[i];
             if (pr.minutes <= 0 || pr.url.isEmpty() || pr.token.isEmpty()) continue;
-            if (!pr.last.isValid() || pr.last.secsTo(now) >= pr.minutes * 60) { syncStep(i); break; }
+            if (!pr.last.isValid() || pr.last.secsTo(now) >= pr.minutes * 60) {
+                const qint64 rtt = pr.rttMs >= 0 ? pr.rttMs : 50000;
+                if (bestIdx < 0 || rtt < bestRtt) { bestIdx = i; bestRtt = rtt; }
+            }
         }
+        if (bestIdx >= 0) syncStep(bestIdx);
     });
     if (!standalone) m_syncTimer.start();
+    // Coalesced immediate store-and-forward upward relay flush (2 s after new downstream data lands)
+    m_relayFlushTimer.setSingleShot(true);
+    m_relayFlushTimer.setInterval(2000);
+    connect(&m_relayFlushTimer, &QTimer::timeout, this, [this] {
+        if (m_standalone || s_hubRole) return;
+        // 1. Pick the fastest upward neighbor between LAN peers and the Main Server Hub
+        int fastestPeerIdx = -1;
+        qint64 fastestPeerRtt = std::numeric_limits<qint64>::max();
+        for (int i = 0; i < m_syncPeers.size(); ++i) {
+            const SyncPeer &pr = m_syncPeers[i];
+            if (pr.url.isEmpty()) continue;
+            const qint64 rtt = pr.rttMs >= 0 ? pr.rttMs : 25000;
+            if (fastestPeerIdx < 0 || rtt < fastestPeerRtt) { fastestPeerIdx = i; fastestPeerRtt = rtt; }
+        }
+        const bool hubEnrolled = m_hubClient && m_hubClient->enrolled();
+        const qint64 hubRtt = (hubEnrolled && m_hubClient->rttMs() >= 0) ? m_hubClient->rttMs() : 30000;
+        if (fastestPeerIdx >= 0 && (!hubEnrolled || fastestPeerRtt <= hubRtt) && !m_syncBusy) {
+            syncStep(fastestPeerIdx);
+        }
+        // 2. Always also trigger best-effort upward relay to the Main Server Hub when enrolled
+        if (hubEnrolled) {
+            m_hubClient->syncNow();
+        } else if (fastestPeerIdx >= 0 && !m_syncBusy) {
+            syncStep(fastestPeerIdx);
+        }
+    });
 }
 
 void Locator::setNotifyStops(bool b)        { m_notifyStops = b; QSettings().setValue("notifyStops", b); }
@@ -1441,7 +1515,8 @@ QString Locator::StateJson() const
 void Locator::tryStarlink()
 {
     QString grpcurl;
-    for (const QString &dir : {QDir::homePath() + "/go/bin", QStringLiteral("/usr/local/bin"), QStringLiteral("/usr/bin"), QDir::homePath() + "/.local/bin"}) {
+    // The app's own directory first: the macOS bundle ships grpcurl next to the binary (the field server has its own HOME)
+    for (const QString &dir : {QCoreApplication::applicationDirPath(), QDir::homePath() + "/go/bin", QStringLiteral("/usr/local/bin"), QStringLiteral("/usr/bin"), QDir::homePath() + "/.local/bin"}) {
         if (QFile::exists(dir + "/grpcurl")) { grpcurl = dir + "/grpcurl"; break; }
     }
     if (grpcurl.isEmpty()) grpcurl = QStandardPaths::findExecutable(QStringLiteral("grpcurl"));
@@ -1877,6 +1952,23 @@ void Locator::tryApple(const QList<AccessPoint> &usable, const QString &why)
 
 void Locator::tryIp(const QString &why)
 {
+    if (const BfAnchor *sa = siteAnchor()) {
+        bool peerAtAnchor = atHome() || m_onSite;
+        for (const DevicePos &d : std::as_const(m_devicePos)) {
+            if (d.source != QLatin1String("ip") && d.acc > 0 && d.acc <= 150 && distanceM(d.lat, d.lon, sa->lat, sa->lon) < 200) {
+                peerAtAnchor = true;
+                break;
+            }
+        }
+        if (peerAtAnchor) {
+            Fix sf = siteFix();
+            if (sf.valid) {
+                accept(sf);
+                finish(true, QStringLiteral("Surveyed anchor position (±%1 m)").arg(sf.accuracy, 0, 'f', 1));
+                return;
+            }
+        }
+    }
     if (!m_useIp) { finish(false, why); return; }
     emit statusMessage(QStringLiteral("Falling back to IP geolocation…"));
     QNetworkRequest req(QUrl(QStringLiteral("http://ip-api.com/json/?fields=status,lat,lon,city,regionName,isp")));
@@ -1933,16 +2025,18 @@ void Locator::accept(Fix cand, const QString &ipCity)
     if (!moved) {
         m_fix.time = cand.time; m_fix.accuracy = cand.accuracy;
         m_fix.apCount = cand.apCount; m_fix.apUsed = cand.apUsed;
+        if (m_fix.place.isEmpty() && !cand.place.isEmpty()) m_fix.place = cand.place;
         saveState();
         emit FixChanged();
         BeaconEvent ev; ev.type = QStringLiteral("fix"); ev.hasPos = true; ev.lat = m_fix.lat; ev.lon = m_fix.lon;
-        ev.text = QStringLiteral("Fix confirmed · ±%1 m via %2").arg(qRound(cand.accuracy)).arg(cand.source == QLatin1String("wifi") ? (cand.provider == QLatin1String("apple") ? QStringLiteral("Apple Wi-Fi") : QStringLiteral("BeaconDB")) : cand.source == QLatin1String("starlink") ? QStringLiteral("Starlink GPS") : QStringLiteral("IP"));
+        ev.text = QStringLiteral("Fix confirmed · ±%1 m via %2").arg(qRound(cand.accuracy)).arg(cand.source == QLatin1String("wifi") ? (cand.provider == QLatin1String("apple") ? QStringLiteral("Apple Wi-Fi") : QStringLiteral("BeaconDB")) : cand.source == QLatin1String("starlink") ? QStringLiteral("Starlink GPS") : cand.source == QLatin1String("anchor") ? QStringLiteral("Surveyed Site Anchor") : QStringLiteral("IP"));
         logEvent(ev);
         return;
     }
     const bool nearby = m_fix.valid && distanceM(m_fix.lat, m_fix.lon, cand.lat, cand.lon) < 500;
-    cand.place = !ipCity.isEmpty() ? ipCity : (nearby ? m_fix.place : QString());
-    if (nearby) { cand.city = m_fix.city; cand.region = m_fix.region; cand.country = m_fix.country; if (m_fix.hasElevation()) cand.elevation = m_fix.elevation; }
+    if (!ipCity.isEmpty()) cand.place = ipCity;
+    else if (cand.place.isEmpty() && nearby) cand.place = m_fix.place;
+    if (nearby) { if (cand.city.isEmpty()) cand.city = m_fix.city; if (cand.region.isEmpty()) cand.region = m_fix.region; if (cand.country.isEmpty()) cand.country = m_fix.country; if (m_fix.hasElevation()) cand.elevation = m_fix.elevation; }
     if (cand.place.isEmpty())
         cand.place = QStringLiteral("%1, %2").arg(cand.lat, 0, 'f', 4).arg(cand.lon, 0, 'f', 4);
     // We're leaving the previous stop: its last confirmation is when we were last seen there
@@ -2987,6 +3081,11 @@ void Locator::saveState() const
     if (mf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         mf.write(QJsonDocument(meshArr).toJson(QJsonDocument::Compact) + "\n");
     }
+    if (!m_standalone) {
+        QFile lf(QStringLiteral("/tmp/beaconfix-live-state.json"));
+        if (lf.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            lf.write(StateJson().toUtf8());
+    }
 }
 
 void Locator::rewriteHistory() const
@@ -3474,7 +3573,7 @@ int Locator::ingestObservations(const QJsonArray &observations, const QString &d
         r.fitDirty = true;
         queueRefit(it.key());                           // even one sample gives a region (docs/GRADING.md §5)
     }
-    if (!m_bulkImport) emit scanUpdated();          // an import repaints once at the end, not per batch
+    if (!m_bulkImport) { emit scanUpdated(); scheduleUpwardRelay(); }   // an import repaints once at the end, not per batch
     return n;
 }
 
@@ -3520,11 +3619,13 @@ int Locator::appendPeerFixes(const QJsonArray &fixes, const QString &device)
         if (m_plates) m_plates->scheduleIncremental();
         emit scanUpdated();
         emit FixChanged();
+        if (!m_bulkImport) scheduleUpwardRelay();
     }
     return n;
 }
 
 static bool importerDevice(const QString &d) { const QString l = d.toLower(); return l == QLatin1String("timeline") || l == QLatin1String("wigle") || l == QLatin1String("gpx") || l == QLatin1String("kml") || l.startsWith(QLatin1String("import")); }
+static QString sanitizePlaceLabel(const QString &p) { return p; }
 
 void Locator::noteDeviceSeen(const QString &device, const QString &kind)
 {
@@ -3711,7 +3812,10 @@ void Locator::loadFromDb()
     if (!recs.isEmpty()) { m_apRecords = recs; m_travelling = trav; m_notTravelling = notTrav; }
     loadSite(); loadProviderCal();
     const QList<Fix> fixes = m_db->loadFixes();
-    if (!fixes.isEmpty()) m_history = fixes;
+    if (!fixes.isEmpty()) {
+        m_history = fixes;
+        for (Fix &hf : m_history) hf.place = sanitizePlaceLabel(hf.place);
+    }
     loadImported();
     QList<Poi> pois; double plat = 0, plon = 0; int prad = 0; QDateTime ptime;
     if (m_db->loadPois(&pois, &plat, &plon, &prad, &ptime)) {
@@ -3732,7 +3836,7 @@ void Locator::loadFromDb()
         const QString dev = f["device"].toString();
         if (dev.isEmpty() || dev == ourDeviceName() || importerDevice(dev)) continue;
         DevicePos &d = m_devicePos[dev]; d.device = dev; d.lat = f["lat"].toDouble(); d.lon = f["lon"].toDouble(); d.acc = f["acc"].toDouble();
-        d.time = QDateTime::fromString(f["time"].toString(), Qt::ISODate); d.source = f["source"].toString(); d.place = f["place"].toString();
+        d.time = QDateTime::fromString(f["time"].toString(), Qt::ISODate); d.source = f["source"].toString(); d.place = sanitizePlaceLabel(f["place"].toString());
         d.kind = kindForDevice(dev);
     }
 }
@@ -3963,6 +4067,7 @@ void Locator::loadSyncPeers()
         const QJsonObject o = v.toObject();
         SyncPeer p; p.url = o["url"].toString().trimmed(); p.token = o["token"].toString(); p.name = o["name"].toString(); p.minutes = o["minutes"].toInt(15);
         p.last = QDateTime::fromString(o["last"].toString(), Qt::ISODate); p.lastResult = o["lastResult"].toString(); p.ok = o["ok"].toBool();
+        p.rttMs = qint64(o["rttMs"].toDouble(-1)); p.role = o["role"].toString();
         if (!p.url.isEmpty()) m_syncPeers << p;
     }
 }
@@ -3971,7 +4076,7 @@ void Locator::saveSyncPeers() const
 {
     QJsonArray arr;
     for (const SyncPeer &p : m_syncPeers)
-        arr.append(QJsonObject{{"url", p.url}, {"token", p.token}, {"name", p.name}, {"minutes", p.minutes}, {"last", p.last.isValid() ? p.last.toString(Qt::ISODate) : QString()}, {"lastResult", p.lastResult}, {"ok", p.ok}});
+        arr.append(QJsonObject{{"url", p.url}, {"token", p.token}, {"name", p.name}, {"minutes", p.minutes}, {"last", p.last.isValid() ? p.last.toString(Qt::ISODate) : QString()}, {"lastResult", p.lastResult}, {"ok", p.ok}, {"rttMs", double(p.rttMs)}, {"role", p.role}});
     QDir().mkpath(QFileInfo(syncFile()).path());
     QSaveFile f(syncFile());
     if (!f.open(QIODevice::WriteOnly)) return;
@@ -3986,11 +4091,90 @@ void Locator::setSyncPeers(const QList<SyncPeer> &peers)
     for (const SyncPeer &p : peers) {
         if (p.url.trimmed().isEmpty()) continue;
         SyncPeer q = p; q.url = p.url.trimmed(); if (q.url.endsWith(QLatin1Char('/'))) q.url.chop(1);
-        for (const SyncPeer &old : m_syncPeers) if (peerKey(old.url) == peerKey(q.url)) { q.last = old.last; q.lastResult = old.lastResult; q.ok = old.ok; }
+        for (const SyncPeer &old : m_syncPeers) if (peerKey(old.url) == peerKey(q.url)) { q.last = old.last; q.lastResult = old.lastResult; q.ok = old.ok; if (q.rttMs < 0) q.rttMs = old.rttMs; if (q.role.isEmpty()) q.role = old.role; }
         keep << q;
     }
     m_syncPeers = keep;
     saveSyncPeers();
+}
+
+void Locator::scheduleUpwardRelay()
+{
+    if (m_standalone || s_hubRole) return;
+    if (!m_relayFlushTimer.isActive()) m_relayFlushTimer.start();
+}
+
+QJsonObject Locator::relayStatusJson() const
+{
+    const QString role = s_hubRole ? QStringLiteral("hub")
+                       : fieldServerRole() ? QStringLiteral("field_server")
+                       : s_headless ? QStringLiteral("node") : QStringLiteral("desktop");
+    QJsonArray neighbors;
+    QString fastestName, fastestUrl, fastestRole;
+    qint64 fastestRtt = std::numeric_limits<qint64>::max();
+
+    if (m_hubClient && m_hubClient->enrolled()) {
+        const QJsonObject hs = m_hubClient->statusJson();
+        const qint64 rtt = m_hubClient->rttMs();
+        const qint64 pushed = m_db ? m_db->kv(QStringLiteral("sync:hub:pushed")).toLongLong() : 0;
+        const qint64 pulled = m_db ? m_db->kv(QStringLiteral("sync:hub:pulled")).toLongLong() : 0;
+        const qint64 curSeq = m_db ? m_db->currentSeq() : 0;
+        neighbors.append(QJsonObject{
+            {"name", QStringLiteral("Main Server Hub")},
+            {"url", m_hubClient->url()},
+            {"role", QStringLiteral("main_server")},
+            {"protocol", QStringLiteral("bfs3")},
+            {"reachable", m_hubClient->lastOk()},
+            {"rttMs", double(rtt)},
+            {"pushedSeq", double(pushed)},
+            {"pulledSeq", double(pulled)},
+            {"pendingSeqLag", double(qMax(0LL, curSeq - pushed))},
+            {"lastSync", hs["lastSync"]},
+            {"lastResult", hs["lastResult"]}
+        });
+        if (m_hubClient->lastOk() && rtt >= 0 && rtt < fastestRtt) {
+            fastestRtt = rtt;
+            fastestName = QStringLiteral("Main Server Hub");
+            fastestUrl = m_hubClient->url();
+            fastestRole = QStringLiteral("main_server");
+        }
+    }
+    for (const SyncPeer &p : m_syncPeers) {
+        const QString key = peerKey(p.url);
+        const qint64 pushed = m_db ? m_db->kv(QStringLiteral("sync:%1:pushed").arg(key)).toLongLong() : 0;
+        const qint64 pulled = m_db ? m_db->kv(QStringLiteral("sync:%1:pulled").arg(key)).toLongLong() : 0;
+        neighbors.append(QJsonObject{
+            {"name", p.name.isEmpty() ? key : p.name},
+            {"url", p.url},
+            {"role", p.role.isEmpty() ? QStringLiteral("peer") : p.role},
+            {"protocol", QStringLiteral("lan_api")},
+            {"reachable", p.ok},
+            {"rttMs", double(p.rttMs)},
+            {"pushedSeq", double(pushed)},
+            {"pulledSeq", double(pulled)},
+            {"lastSync", p.last.isValid() ? QJsonValue(p.last.toString(Qt::ISODate)) : QJsonValue()},
+            {"lastResult", p.lastResult}
+        });
+        if (p.ok && p.rttMs >= 0 && p.rttMs < fastestRtt) {
+            fastestRtt = p.rttMs;
+            fastestName = p.name.isEmpty() ? key : p.name;
+            fastestUrl = p.url;
+            fastestRole = p.role.isEmpty() ? QStringLiteral("peer") : p.role;
+        }
+    }
+    return QJsonObject{
+        {"device", ourDeviceName()},
+        {"role", role},
+        {"isFieldServer", fieldServerRole()},
+        {"storeAndForward", true},
+        {"currentSeq", double(m_db ? m_db->currentSeq() : 0)},
+        {"fastestUpwardNeighbor", fastestName.isEmpty() ? QJsonValue() : QJsonValue(QJsonObject{
+            {"name", fastestName}, {"url", fastestUrl}, {"role", fastestRole}, {"rttMs", double(fastestRtt)}
+        })},
+        {"upwardNeighbors", neighbors},
+        {"meshNodesOnline", int(meshNodes().size())},
+        {"linkedDevices", linkedDevices().size()}
+    };
 }
 
 // One push/pull round over `send` (see locator.h). Cursors per key in the database: "pushed" (our last change the
@@ -4000,44 +4184,70 @@ void Locator::syncRound(const QString &key, const QString &peerLabel, SyncSend s
 {
     const QString me = selfName.isEmpty() ? ourDeviceName() : selfName;
     if (!m_dbUsable) { done(false, QStringLiteral("map database not writable"), 0); return; }
-    struct Ctx { int pushedObs = 0, pushedFixes = 0, pulledObs = 0, pulledAps = 0, pulledFixes = 0, rounds = 0; };
+    struct Ctx { int pushedObs = 0, pushedFixes = 0, pushedAudits = 0, pushedNodes = 0, pulledObs = 0, pulledAps = 0, pulledFixes = 0, pulledAudits = 0, pulledNodes = 0, rounds = 0; };
     auto ctx = QSharedPointer<Ctx>::create();
     // Pull loop (after the push): GET db/changes?since=<pulled>
     auto pull = QSharedPointer<std::function<void()>>::create();
     *pull = [this, ctx, key, peerLabel, send, done, pull, me] {
         const qint64 since = m_db->kv(QStringLiteral("sync:%1:pulled").arg(key)).toLongLong();
-        send("GET", QStringLiteral("db/changes?since=%1&limit=2000").arg(since), QByteArray(), [this, ctx, key, peerLabel, done, pull, me](int status, const QJsonObject &o, const QString &error) {
+        send("GET", QStringLiteral("db/changes?since=%1&limit=100").arg(since), QByteArray(), [this, ctx, key, peerLabel, done, pull, me](int status, const QJsonObject &o, const QString &error) {
             if (!error.isEmpty()) { done(false, QStringLiteral("pull: %1").arg(error), status); return; }
+            const qint64 pushedBefore = m_db->kv(QStringLiteral("sync:%1:pushed").arg(key)).toLongLong();
+            const qint64 seqBefore = m_db->currentSeq();
             QJsonArray obs; for (const QJsonValue &v : o["observations"].toArray()) if (v.toObject()["device"].toString() != me) obs.append(v);   // our own samples coming back
             QJsonArray fixes; for (const QJsonValue &v : o["fixes"].toArray()) if (v.toObject()["device"].toString() != me) fixes.append(v);
             QJsonArray aps; for (const QJsonValue &v : o["aps"].toArray()) if (v.toObject()["lat"].isDouble() && v.toObject()["source"].toString() != QLatin1String("peer")) aps.append(v);
+            QJsonArray audits; for (const QJsonValue &v : o["networkAudits"].toArray()) if (v.toObject()["device"].toString() != me) audits.append(v);
+            QJsonArray nodeDets; for (const QJsonValue &v : o["nodeDetections"].toArray()) if (v.toObject()["device"].toString() != me) nodeDets.append(v);
+            const bool prevBulk = m_bulkImport;
+            m_bulkImport = true;   // suppress re-triggering upward relay for rows we just pulled
             ctx->pulledObs += qMax(0, ingestObservations(obs, peerLabel));
             ctx->pulledAps += qMax(0, mergePeerAps(aps, peerLabel));
             ctx->pulledFixes += qMax(0, appendPeerFixes(fixes, peerLabel));
             mergeAnchors(o["anchors"].toArray());                                  // newest placedAt / deletedAt wins
             if (m_plates && !o["plateEvents"].toArray().isEmpty()) m_plates->ingest(o["plateEvents"].toArray(), peerLabel, false);   // merged per docs/SIGHTINGS.md §1.1
+            if (!audits.isEmpty()) ctx->pulledAudits += qMax(0, ingestNetworkAudits(audits, peerLabel));
+            if (!nodeDets.isEmpty()) ctx->pulledNodes += qMax(0, m_db->ingestNodeDetections(nodeDets, peerLabel));
+            m_bulkImport = prevBulk;
+            if (pushedBefore == seqBefore && m_db->currentSeq() > seqBefore) {
+                // Everything allocated in (seqBefore, currentSeq()] came from `key` during this pull: advance `pushed` so we don't echo it back to `key`
+                m_db->setKv(QStringLiteral("sync:%1:pushed").arg(key), QString::number(m_db->currentSeq()));
+            }
             m_db->setKv(QStringLiteral("sync:%1:pulled").arg(key), QString::number(qint64(o["cursor"].toDouble())));
             if (o["more"].toBool() && ++ctx->rounds < 50) { (*pull)(); return; }
             if (m_dbUsable) m_db->scheduleFlush();          // background write; the pulled rows are re-pulled if it never lands
-            done(true, QStringLiteral("pushed %1 samples + %2 stops, pulled %3 samples, %4 positions, %5 stops").arg(ctx->pushedObs).arg(ctx->pushedFixes).arg(ctx->pulledObs).arg(ctx->pulledAps).arg(ctx->pulledFixes), 200);
+            done(true, QStringLiteral("pushed %1 samples + %2 stops + %3 audits + %4 node detections, pulled %5 samples, %6 positions, %7 stops, %8 audits, %9 node detections")
+                           .arg(ctx->pushedObs).arg(ctx->pushedFixes).arg(ctx->pushedAudits).arg(ctx->pushedNodes)
+                           .arg(ctx->pulledObs).arg(ctx->pulledAps).arg(ctx->pulledFixes).arg(ctx->pulledAudits).arg(ctx->pulledNodes), 200);
         });
     };
-    // Push loop: POST db/sync with our changes since <pushed>
+    // Push loop: POST db/sync with our changes since <pushed> (including store-and-forward rows from downstream nodes!)
     auto push = QSharedPointer<std::function<void()>>::create();
-    *push = [this, ctx, key, send, done, pull, push, me] {
+    *push = [this, ctx, key, peerLabel, send, done, pull, push, me] {
         const qint64 since = m_db->kv(QStringLiteral("sync:%1:pushed").arg(key)).toLongLong();
         bool more = false; qint64 cursor = 0;
         QJsonObject ch = m_db->changesSince(since, 500, &more, &cursor);      // small pushes: the peer merges + queues refits per request
-        QJsonArray obs; for (const QJsonValue &v : ch["observations"].toArray()) if (v.toObject()["device"].toString().isEmpty()) obs.append(v);   // ours only, not what peers gave us
-        QJsonArray fixes; for (const QJsonValue &v : ch["fixes"].toArray()) if (v.toObject()["device"].toString().isEmpty()) fixes.append(v);
+        auto forwardRow = [&](const QJsonValue &v) -> QJsonObject {
+            QJsonObject row = v.toObject();
+            const QString d = row["device"].toString();
+            if (d.isEmpty()) row["device"] = me;
+            return row;
+        };
+        QJsonArray obs; for (const QJsonValue &v : ch["observations"].toArray()) { const QString d = v.toObject()["device"].toString(); if (d != peerLabel && !importerDevice(d)) obs.append(forwardRow(v)); }
+        QJsonArray fixes; for (const QJsonValue &v : ch["fixes"].toArray()) { const QString d = v.toObject()["device"].toString(); if (d != peerLabel && !importerDevice(d)) fixes.append(forwardRow(v)); }
         QJsonArray aps; for (const QJsonValue &v : ch["aps"].toArray()) { const QJsonObject a = v.toObject(); if (a["source"].toString() == QLatin1String("trilat") || a["source"].toString() == QLatin1String("placed")) aps.append(a); }
         const QJsonArray anchorsOut = ch["anchors"].toArray();
-        QJsonArray plateOut; for (const QJsonValue &v : ch["plateEvents"].toArray()) if (v.toObject()["device"].toString().isEmpty()) plateOut.append(v);   // ours (records only)
-        if (obs.isEmpty() && fixes.isEmpty() && aps.isEmpty() && anchorsOut.isEmpty() && plateOut.isEmpty()) { m_db->setKv(QStringLiteral("sync:%1:pushed").arg(key), QString::number(cursor)); (*pull)(); return; }
-        const QJsonObject body{{"device", me}, {"observations", obs}, {"aps", aps}, {"fixes", fixes}, {"anchors", anchorsOut}, {"plateEvents", plateOut}};
+        QJsonArray plateOut; for (const QJsonValue &v : ch["plateEvents"].toArray()) { const QString d = v.toObject()["device"].toString(); if (d != peerLabel) plateOut.append(forwardRow(v)); }
+        QJsonArray auditsOut; for (const QJsonValue &v : ch["networkAudits"].toArray()) { const QString d = v.toObject()["device"].toString(); if (d != peerLabel) auditsOut.append(forwardRow(v)); }
+        QJsonArray nodeDetsOut; for (const QJsonValue &v : ch["nodeDetections"].toArray()) { const QString d = v.toObject()["device"].toString(); if (d != peerLabel) nodeDetsOut.append(forwardRow(v)); }
+        if (obs.isEmpty() && fixes.isEmpty() && aps.isEmpty() && anchorsOut.isEmpty() && plateOut.isEmpty() && auditsOut.isEmpty() && nodeDetsOut.isEmpty()) { m_db->setKv(QStringLiteral("sync:%1:pushed").arg(key), QString::number(cursor)); (*pull)(); return; }
+        const QJsonObject body{{"device", me}, {"observations", obs}, {"aps", aps}, {"fixes", fixes}, {"anchors", anchorsOut}, {"plateEvents", plateOut}, {"networkAudits", auditsOut}, {"nodeDetections", nodeDetsOut}};
         send("POST", QStringLiteral("db/sync"), QJsonDocument(body).toJson(QJsonDocument::Compact), [this, ctx, key, cursor, more, done, pull, push](int status, const QJsonObject &o, const QString &error) {
             if (!error.isEmpty()) { done(false, QStringLiteral("push: %1").arg(error), status); return; }
-            ctx->pushedObs += o["accepted"].toObject()["observations"].toInt(); ctx->pushedFixes += o["accepted"].toObject()["fixes"].toInt();
+            ctx->pushedObs += o["accepted"].toObject()["observations"].toInt();
+            ctx->pushedFixes += o["accepted"].toObject()["fixes"].toInt();
+            ctx->pushedAudits += o["accepted"].toObject()["networkAudits"].toInt();
+            ctx->pushedNodes += o["accepted"].toObject()["nodeDetections"].toInt();
             m_db->setKv(QStringLiteral("sync:%1:pushed").arg(key), QString::number(cursor));
             if (more && ++ctx->rounds < 50) { (*push)(); return; }
             ctx->rounds = 0; (*pull)();
@@ -4114,11 +4324,17 @@ void Locator::syncStep(int i)
             });
         });
     };
+    QElapsedTimer helloTimer; helloTimer.start();
     QNetworkReply *hello = m_nam.get(request(QStringLiteral("hello")));
-    connect(hello, &QNetworkReply::finished, this, [this, hello, peerName, peer, done, round, identityAuth] {
+    connect(hello, &QNetworkReply::finished, this, [this, i, hello, helloTimer, peerName, peer, done, round, identityAuth] {
         hello->deleteLater();
+        const qint64 rttMs = helloTimer.elapsed();
         const QJsonObject o = QJsonDocument::fromJson(hello->readAll()).object();
         if (hello->error() != QNetworkReply::NoError) { done(false, QStringLiteral("hello: %1").arg(hello->errorString())); return; }
+        if (i < m_syncPeers.size()) {
+            m_syncPeers[i].rttMs = rttMs;
+            if (!o["role"].toString().isEmpty()) m_syncPeers[i].role = o["role"].toString();
+        }
         bool sync = false, identity = false;
         for (const QJsonValue &v : o["features"].toArray()) { if (v.toString() == QLatin1String("sync")) sync = true; if (v.toString() == QLatin1String("identity")) identity = true; }
         if (!sync) { done(false, QStringLiteral("%1 runs BeaconFix %2 without the sync API (needs 3.4+)").arg(o["hostname"].toString(), o["version"].toString())); return; }
@@ -4830,6 +5046,27 @@ Fix Locator::siteFix() const
     f.source = QStringLiteral("anchor"); f.provider = QStringLiteral("site");
     f.time = QDateTime::currentDateTime(); f.apCount = m_aps.size();
     if (a->hasAlt) f.elevation = a->alt;
+    for (const DevicePos &dp : m_devicePos) {
+        if (!dp.place.isEmpty() && dp.source != QLatin1String("ip") && distanceM(dp.lat, dp.lon, f.lat, f.lon) < 2000) {
+            f.place = dp.place;
+            break;
+        }
+    }
+    if (f.place.isEmpty()) {
+        for (int i = m_history.size() - 1; i >= 0; --i) {
+            const Fix &hf = m_history[i];
+            if (!hf.place.isEmpty() && hf.source != QLatin1String("ip") && distanceM(hf.lat, hf.lon, f.lat, f.lon) < 2000) {
+                f.place = hf.place;
+                f.city = hf.city;
+                f.region = hf.region;
+                f.country = hf.country;
+                break;
+            }
+        }
+    }
+    if (f.place.isEmpty()) {
+        f.place = !a->name.isEmpty() ? a->name : QStringLiteral("%1, %2").arg(f.lat, 0, 'f', 4).arg(f.lon, 0, 'f', 4);
+    }
     return f;
 }
 
@@ -4860,8 +5097,10 @@ bool Locator::updateSite(const QList<AccessPoint> &aps)
     if (m_siteScans < 5) {
         const bool recent = placed.isValid() && placed.secsTo(now) < 7200;
         bool gpsNear = false;
+        for (const AccessPoint &ap : aps)
+            if (isHome(ap)) { gpsNear = true; break; }
         for (const DevicePos &d : m_devicePos)
-            if (d.time.isValid() && d.time.secsTo(now) < 180 && d.acc > 0 && d.acc <= 15 && distanceM(d.lat, d.lon, a->lat, a->lon) < 30) gpsNear = true;
+            if (d.source != QLatin1String("ip") && d.acc > 0 && d.acc <= 100 && distanceM(d.lat, d.lon, a->lat, a->lon) < 100) gpsNear = true;
         on = recent || gpsNear || m_onSite;
     } else if (m_onSite) {
         if (overlap < 0.3 || (common >= 3 && rms > 15)) on = ++m_siteMiss < 2; else { m_siteMiss = 0; on = true; }
@@ -5078,7 +5317,7 @@ QStringList Locator::features()
     return {QStringLiteral("sync"), QStringLiteral("locate"), QStringLiteral("home"), QStringLiteral("events"), QStringLiteral("stream"), QStringLiteral("estimates"),
             QStringLiteral("identity"), QStringLiteral("peers"), QStringLiteral("anchors"), QStringLiteral("ranging"), QStringLiteral("aps-paging"), QStringLiteral("grant-control"),
             QStringLiteral("pediatric"), QStringLiteral("whoami"), QStringLiteral("grades"), QStringLiteral("flock"), QStringLiteral("heatmap"), QStringLiteral("plate-events"),
-            QStringLiteral("camera-trust"), QStringLiteral("route-avoid")};
+            QStringLiteral("camera-trust"), QStringLiteral("route-avoid"), QStringLiteral("test-networks"), QStringLiteral("network-audits")};
 }
 
 // ── D-Bus ────────────────────────────────────────────────────────────────────
@@ -5781,6 +6020,30 @@ void Locator::initMeshUdp()
     }
 }
 
+// Best-known node name for a UDP sender: loopback means the USB/BLE bridge (pick the
+// most recently seen USB-attached node), otherwise the mesh node whose transport is
+// "wifi" and whose mac matches the sender (fallback: any online node seen from this IP).
+QString Locator::nodeNameForSender(const QHostAddress &sender) const
+{
+    QString best;
+    QDateTime bestSeen;
+    for (auto it = m_meshNodes.constBegin(); it != m_meshNodes.constEnd(); ++it) {
+        const MeshNodeInfo &n = it.value();
+        if (!n.online) continue;
+        if (sender.isLoopback()) {
+            if (n.isUsb && (!bestSeen.isValid() || n.lastSeen > bestSeen)) {
+                best = n.name;
+                bestSeen = n.lastSeen;
+            }
+            continue;
+        }
+        // Untagged LAN datagrams come from the node itself; match by the node's mac when known.
+        if (n.transport == QLatin1String("wifi") && !n.mac.isEmpty() && sender.toString().endsWith(n.mac.right(2)))
+            return n.name;
+    }
+    return best;
+}
+
 void Locator::processMeshPacket(const QByteArray &data, const QHostAddress &sender)
 {
     QJsonDocument doc = QJsonDocument::fromJson(data.trimmed());
@@ -5902,6 +6165,141 @@ void Locator::processMeshPacket(const QByteArray &data, const QHostAddress &send
                 n.accM = o.value(QStringLiteral("acc")).toDouble(5.0);
                 n.hasLocation = true;
                 n.lastGpsSync = now;
+            }
+        }
+    }
+
+    // ── ESP32 RF audit reports (firmware RfAuditEngine: "rf audit" / "rf eapol" commands) ──
+    // Rows arrive as individual JSON lines over the bridge; rf_ap rows are accumulated per
+    // sender until rf_audit_end, then merged into the encrypted network_audits table and
+    // relayed upward like any other audit data.
+    if (type == QLatin1String("rf_audit_begin")) {
+        const QString key = sender.toString();
+        m_nodeAuditBuf[key] = QJsonArray();
+        m_nodeAuditStart[key] = now;
+        nodeName = nodeNameForSender(sender);
+        if (!nodeName.isEmpty()) {
+            MeshNodeInfo &n = m_meshNodes[nodeName];
+            n.auditActive = true;
+            n.lastAudit = now;
+            n.auditAps = 0;
+        }
+    } else if (type == QLatin1String("rf_ap")) {
+        const QString key = sender.toString();
+        if (!m_nodeAuditBuf.contains(key)) {
+            m_nodeAuditBuf[key] = QJsonArray();
+            m_nodeAuditStart[key] = now;
+        }
+        const QString bssid = o.value(QStringLiteral("bssid")).toString().toUpper();
+        const QString serial = o.value(QStringLiteral("serial")).toString();
+        const QString ssid = o.value(QStringLiteral("ssid")).toString();
+        if (!bssid.isEmpty()) {
+            const int score = qRound(o.value(QStringLiteral("score")).toDouble(0));
+            QString grade = QStringLiteral("F");
+            if (score >= 85) grade = QStringLiteral("A");
+            else if (score >= 70) grade = QStringLiteral("B");
+            else if (score >= 55) grade = QStringLiteral("C");
+            else if (score >= 40) grade = QStringLiteral("D");
+            const int pmf = o.value(QStringLiteral("pmf")).toInt(0);
+            const int wps = o.value(QStringLiteral("wps")).toInt(0);
+            QJsonArray bssids{QJsonObject{
+                {QStringLiteral("bssid"), bssid},
+                {QStringLiteral("ch"), int(o.value(QStringLiteral("ch")).toInt(0))},
+                {QStringLiteral("score"), score},
+                {QStringLiteral("stars"), int(o.value(QStringLiteral("stars")).toInt(0))},
+                {QStringLiteral("stability"), o.value(QStringLiteral("stab")).toDouble(0)},
+                {QStringLiteral("snrDb"), o.value(QStringLiteral("snr")).toDouble(0)},
+                {QStringLiteral("distanceM"), o.value(QStringLiteral("dist_m")).toDouble(0)},
+                {QStringLiteral("vendor"), o.value(QStringLiteral("vendor")).toString()},
+                {QStringLiteral("protectedUplink"), o.value(QStringLiteral("uplink")).toBool(false)},
+            }};
+            QJsonObject row{
+                {QStringLiteral("uid"), serial.isEmpty() ? (bssid + QStringLiteral("-esp32")) : serial},
+                {QStringLiteral("runId"), QStringLiteral("esp32-%1-%2").arg(nodeNameForSender(sender), now.toMSecsSinceEpoch())},
+                {QStringLiteral("ssid"), ssid.isEmpty() ? QStringLiteral("hidden-%1").arg(bssid.mid(9)) : ssid},
+                {QStringLiteral("primaryBssid"), bssid},
+                {QStringLiteral("bssidCount"), 1},
+                {QStringLiteral("strongestDbm"), -100},
+                {QStringLiteral("security"), o.value(QStringLiteral("sec")).toString()},
+                {QStringLiteral("pmf"), pmf == 2 ? QStringLiteral("required") : (pmf == 1 ? QStringLiteral("optional") : QStringLiteral("off"))},
+                {QStringLiteral("wps"), wps == 1 ? QStringLiteral("unlocked") : (wps == 2 ? QStringLiteral("locked") : QStringLiteral("disabled"))},
+                {QStringLiteral("score"), score},
+                {QStringLiteral("grade"), grade},
+                {QStringLiteral("mode"), QStringLiteral("esp32-passive")},
+                {QStringLiteral("timeMs"), double(now.toMSecsSinceEpoch())},
+                {QStringLiteral("startedAt"), now.toUTC().toString(Qt::ISODate)},
+                {QStringLiteral("completedAt"), now.toUTC().toString(Qt::ISODateWithMs)},
+                {QStringLiteral("bssids"), bssids},
+                {QStringLiteral("findings"), QJsonArray()},
+                {QStringLiteral("changes"), QJsonArray()},
+            };
+            QJsonArray buf = m_nodeAuditBuf.value(key);
+            buf.append(row);
+            m_nodeAuditBuf.insert(key, buf);
+        }
+    } else if (type == QLatin1String("rf_audit_end")) {
+        const QString key = sender.toString();
+        const QJsonArray rows = m_nodeAuditBuf.take(key);
+        m_nodeAuditStart.remove(key);
+        nodeName = nodeNameForSender(sender);
+        if (!nodeName.isEmpty()) {
+            MeshNodeInfo &n = m_meshNodes[nodeName];
+            n.auditActive = false;
+            n.auditAps = rows.size();
+            n.lastAudit = now;
+        }
+        if (m_dbUsable && !rows.isEmpty()) {
+            QJsonArray alerts;
+            if (ingestNetworkAudits(rows, nodeName.isEmpty() ? QStringLiteral("esp32-node") : nodeName, &alerts) > 0) {
+                scheduleUpwardRelay();
+            }
+            if (!alerts.isEmpty())
+                emit networkAuditsUpdated(alerts);
+        }
+        emit meshNodesChanged();
+    } else if (type == QLatin1String("rf_eapol")) {
+        nodeName = nodeNameForSender(sender);
+        if (!nodeName.isEmpty()) {
+            MeshNodeInfo &n = m_meshNodes[nodeName];
+            n.auditEapol += 1;
+        }
+    } else if (type == QLatin1String("rf_eapol_summary")) {
+        nodeName = nodeNameForSender(sender);
+        if (!nodeName.isEmpty()) {
+            MeshNodeInfo &n = m_meshNodes[nodeName];
+            n.auditEapol = o.value(QStringLiteral("total_eapol_frames")).toInt();
+        }
+    }
+
+    // Store-and-forward ingestion of small-node detections (direct UDP, USB/BLE bridge, or LoRa/ESP-NOW mesh_telemetry)
+    if (m_dbUsable && m_db) {
+        QJsonObject detObj;
+        QString detNode;
+        if (type == QLatin1String("probe") || type == QLatin1String("beacon") ||
+            type == QLatin1String("alert") || type == QLatin1String("ble_tracker")) {
+            detObj = o;
+            detNode = o.value(QStringLiteral("node")).toString();
+        } else if (type == QLatin1String("mesh_telemetry")) {
+            const QJsonObject inner = o.value(QStringLiteral("data")).toObject();
+            const QString innerType = inner.value(QStringLiteral("type")).toString();
+            if (innerType == QLatin1String("probe") || innerType == QLatin1String("beacon") ||
+                innerType == QLatin1String("alert") || innerType == QLatin1String("ble_tracker")) {
+                detObj = inner;
+                detNode = o.value(QStringLiteral("origin")).toString(inner.value(QStringLiteral("node")).toString());
+                if (!detObj.contains(QStringLiteral("node")) && !detNode.isEmpty()) detObj[QStringLiteral("node")] = detNode;
+            }
+        } else if (type == QLatin1String("sf_end") && m_nodeUdp && !sender.isLoopback()) {
+            const qint64 lastSeq = o.value(QStringLiteral("last")).toVariant().toLongLong();
+            if (lastSeq > 0) {
+                const QByteArray ack = QStringLiteral("sf ack %1\n").arg(lastSeq).toUtf8();
+                m_nodeUdp->writeDatagram(ack, sender, 47824);
+            }
+        }
+        if (!detObj.isEmpty()) {
+            if (!detObj.contains(QStringLiteral("time"))) detObj[QStringLiteral("time")] = now.toMSecsSinceEpoch();
+            const QString srcDev = detNode.isEmpty() ? ourDeviceName() : detNode;
+            if (m_db->ingestNodeDetections(QJsonArray{detObj}, srcDev) > 0) {
+                scheduleUpwardRelay();
             }
         }
     }
@@ -6245,4 +6643,121 @@ QJsonArray Locator::listNameplates() const
     return QJsonArray();
 }
 
+int Locator::ingestNetworkAuditReport(const QJsonObject &report, const QString &device, bool forceRecord, QJsonArray *alertsOut)
+{
+    if (!m_dbUsable) return 0;
+    const QString dev = device.isEmpty() ? ourDeviceName() : device;
+    QJsonArray alerts;
+    const int n = m_db->ingestNetworkAuditReport(report, dev, forceRecord, &alerts);
+    if (alertsOut) *alertsOut = alerts;
+    if (n > 0 && !alerts.isEmpty()) {
+        QStringList changedSummaries;
+        QStringList findingSummaries;
+        for (const QJsonValue &av : alerts) {
+            const QJsonObject a = av.toObject();
+            const QString ssid = a.value(QStringLiteral("ssid")).toString();
+            const QString summary = a.value(QStringLiteral("summary")).toString();
+            const QJsonArray changes = a.value(QStringLiteral("changes")).toArray();
+            const QJsonArray findings = a.value(QStringLiteral("findings")).toArray();
 
+            BeaconEvent ev;
+            ev.type = QStringLiteral("rf_audit");
+            ev.ssid = ssid;
+            ev.text = summary;
+            ev.extra = a;
+            if (m_fix.valid) { ev.hasPos = true; ev.lat = m_fix.lat; ev.lon = m_fix.lon; }
+            logEvent(ev);
+
+            if (!changes.isEmpty()) {
+                QStringList cList;
+                for (const QJsonValue &cv : changes) cList << cv.toString();
+                changedSummaries << QStringLiteral("%1 (%2)").arg(ssid, cList.join(QStringLiteral("; ")));
+            }
+            for (const QJsonValue &fv : findings) {
+                const QJsonObject f = fv.toObject();
+                const QString sev = f.value(QStringLiteral("severity")).toString();
+                if (sev == QLatin1String("high") || sev == QLatin1String("warn") || forceRecord) {
+                    findingSummaries << QStringLiteral("%1: %2").arg(ssid, f.value(QStringLiteral("title")).toString());
+                }
+            }
+        }
+        if (!changedSummaries.isEmpty()) {
+            notify(QStringLiteral("🔬 RF Test Network Change Detected (%1)").arg(dev),
+                   changedSummaries.mid(0, 4).join(QStringLiteral("\n")),
+                   QStringLiteral("network-wireless"));
+            emit statusMessage(QStringLiteral("RF Audit change on %1: %2").arg(dev, changedSummaries.first()));
+        } else if (forceRecord && !findingSummaries.isEmpty()) {
+            notify(QStringLiteral("🔬 RF Audit Complete (%1 networks logged)").arg(n),
+                   findingSummaries.mid(0, 4).join(QStringLiteral("\n")),
+                   QStringLiteral("security-high"));
+            emit statusMessage(QStringLiteral("RF Audit logged %1 network(s) to encrypted DB").arg(n));
+        }
+        emit networkAuditsUpdated(alerts);
+    }
+    if (n > 0 && !m_bulkImport) scheduleUpwardRelay();
+    return n;
+}
+
+int Locator::ingestNetworkAudits(const QJsonArray &rows, const QString &device, QJsonArray *alertsOut)
+{
+    if (!m_dbUsable || rows.isEmpty()) return 0;
+    QJsonArray alerts;
+    const int n = m_db->ingestNetworkAudits(rows, device, &alerts);
+    if (alertsOut) *alertsOut = alerts;
+    if (n > 0 && !alerts.isEmpty()) {
+        QStringList changedSummaries;
+        for (const QJsonValue &av : alerts) {
+            const QJsonObject a = av.toObject();
+            const QString ssid = a.value(QStringLiteral("ssid")).toString();
+            const QString summary = a.value(QStringLiteral("summary")).toString();
+            const QJsonArray changes = a.value(QStringLiteral("changes")).toArray();
+            if (!changes.isEmpty()) {
+                BeaconEvent ev;
+                ev.type = QStringLiteral("rf_audit");
+                ev.ssid = ssid;
+                ev.text = QStringLiteral("[%1] %2").arg(a.value(QStringLiteral("device")).toString(device), summary);
+                ev.extra = a;
+                logEvent(ev);
+                QStringList cList;
+                for (const QJsonValue &cv : changes) cList << cv.toString();
+                changedSummaries << QStringLiteral("%1: %2").arg(ssid, cList.join(QStringLiteral("; ")));
+            }
+        }
+        if (!changedSummaries.isEmpty()) {
+            notify(QStringLiteral("📡 Distributed RF Audit Alert (%1)").arg(device),
+                   changedSummaries.mid(0, 4).join(QStringLiteral("\n")),
+                   QStringLiteral("network-wireless"));
+        }
+        emit networkAuditsUpdated(alerts);
+    }
+    if (n > 0 && !m_bulkImport) scheduleUpwardRelay();
+    return n;
+}
+
+QJsonArray Locator::networkAudits(qint64 sinceMs, int limit, const QString &ssid) const
+{
+    if (!m_db || !m_db->isOpen()) return QJsonArray();
+    return m_db->networkAudits(sinceMs, limit, ssid);
+}
+
+QJsonArray Locator::latestNetworkAuditsBySsid() const
+{
+    if (!m_db || !m_db->isOpen()) return QJsonArray();
+    return m_db->latestNetworkAuditsBySsid();
+}
+
+QJsonArray Locator::networkAuditsByPskFingerprint(const QString &fingerprint, int limit) const
+{
+    if (!m_db || !m_db->isOpen()) return QJsonArray();
+    return m_db->networkAuditsByPskFingerprint(fingerprint, limit);
+}
+
+void preferOpenSslTls()
+{
+#ifdef Q_OS_MACOS
+    if (QSslSocket::activeBackend() != QLatin1String("openssl") && QSslSocket::availableBackends().contains(QLatin1String("openssl")))
+        QSslSocket::setActiveBackend(QStringLiteral("openssl"));
+    if (qEnvironmentVariableIsSet("BEACONFIX_DEBUG"))
+        fprintf(stderr, "beaconfix: TLS backend %s (%s)\n", qPrintable(QSslSocket::activeBackend()), qPrintable(QSslSocket::sslLibraryVersionString()));
+#endif
+}
