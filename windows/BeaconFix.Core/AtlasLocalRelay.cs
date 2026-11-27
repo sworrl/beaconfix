@@ -19,15 +19,17 @@ public sealed class AtlasLocalRelay : IDisposable
     ];
 
     private readonly Func<string> _upstreamProvider;
+    private readonly Func<string>? _apiKeyProvider;
     private readonly int _port;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(40) };
+    private readonly HttpClient _http = LanHttp.Create(TimeSpan.FromSeconds(40));
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
 
-    public AtlasLocalRelay(Func<string> upstreamProvider, int port = 8641)
+    public AtlasLocalRelay(Func<string> upstreamProvider, int port = 8641, Func<string>? apiKeyProvider = null)
     {
         _upstreamProvider = upstreamProvider;
         _port = port;
+        _apiKeyProvider = apiKeyProvider;
     }
 
     public void Start()
@@ -127,6 +129,9 @@ public sealed class AtlasLocalRelay : IDisposable
                 {
                     using var msg = new HttpRequestMessage(method, t + query);
                     msg.Headers.TryAddWithoutValidation("User-Agent", "BeaconFix-AtlasRelay/2.0");
+                    var apiKey = _apiKeyProvider?.Invoke()?.Trim();
+                    if (!string.IsNullOrEmpty(apiKey) && path != "/overpass")
+                        msg.Headers.TryAddWithoutValidation("X-Atlas-Key", apiKey);
                     if (body is not null)
                         msg.Content = new StringContent(body, Encoding.UTF8, contentType);
 

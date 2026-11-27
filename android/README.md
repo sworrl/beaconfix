@@ -63,6 +63,7 @@ ways with every BeaconFix desktop or laptop that shares your identity.
   to the RV's desktop (never the identity, tokens or settings).
 - **Weather, Freeze & Radar.** Built-in live weather driven from the active phone or paired desktop fix: Open-Meteo current conditions, feels-like, humidity, dew point, pressure trend, UV, wind/gusts, 24-hour strip, 7-day thermal Hi/Lo range bars with a 32 F / 0 C freeze tick, sub-freezing/hard-freeze outlook timing until thaw, US NWS weather alerts, real solar day/night progress bar with moon phase/illumination, and an embedded interactive Windy radar view with switchable overlays (Radar, Satellite, Wind, Gusts, Temp, Rain, Snow, Clouds, Pressure).
 - **Android Desktop Mode & Adaptive Layout.** Resizable multi-window layout (`WindowWidthSizeClass`) with a scrollable `NavigationRail`, two-column Home dashboard, and a side-by-side Weather Forecast + Live Radar workspace on wide/external displays.
+- **Self-hosted [Atlas](https://github.com/sworrl/atlas) local maps.** Configure an optional **Atlas Base URL** and **Atlas API Key** under *Settings -> Atlas local maps* to serve Streets, Dark, Topo, Satellite, Clarity, USGS, VIIRS, and hybrid road/label overlays from your LAN/VPN Atlas server instead of public tile servers.
 - **Connected Wi-Fi safety**: the network you are on, graded like the beacon audit, with an
   optional alert for open networks.
 - **Home-screen widgets** (Help, Location, Beacons, Sync, Map) and a permanent, silent **status

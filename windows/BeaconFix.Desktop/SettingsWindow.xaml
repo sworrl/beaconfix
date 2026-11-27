@@ -56,9 +56,9 @@
                 </ComboBox>
                 <TextBlock Text="SpectraNode / Gattrose LAN URL" Foreground="{StaticResource Muted}" Margin="0,4" />
                 <TextBox x:Name="SpectraNodeBox" Margin="0,0,0,8" />
-                <TextBlock Text="Atlas LAN URL" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBlock Text="Atlas LAN URL (self-hosted https://github.com/sworrl/atlas — blank = public tiles)" Foreground="{StaticResource Muted}" Margin="0,4" />
                 <TextBox x:Name="AtlasUrlBox" Margin="0,0,0,8" />
-                <TextBlock Text="Atlas key (X-Atlas-Key)" Foreground="{StaticResource Muted}" Margin="0,4" />
+                <TextBlock Text="Atlas key (X-Atlas-Key, optional)" Foreground="{StaticResource Muted}" Margin="0,4" />
                 <TextBox x:Name="AtlasKeyBox" Margin="0,0,0,8" />
                 <CheckBox x:Name="ManualLocationCheck" Content="Use a fixed location (when Windows location is denied)" Foreground="{StaticResource Text}" Margin="0,0,0,4" />
                 <Grid Margin="0,0,0,8">

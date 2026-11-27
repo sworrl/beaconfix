@@ -139,6 +139,7 @@ fun MapScreen(
         ?: me.fix ?: views.firstOrNull()?.location?.takeIf { it.valid }?.let { org.sworrl.beaconfix.data.db.FixEntity(time = 0, lat = it.lat, lon = it.lon, acc = it.accuracy, source = "desktop") }
     // places: the offline cache, through the saved filter; the place whose sheet is open always draws
     val cached by placesVm.places.collectAsStateWithLifecycle(); val style by placesVm.style.collectAsStateWithLifecycle(); val filter by placesVm.filter.collectAsStateWithLifecycle()
+    val atlasUrl by placesVm.atlasUrl.collectAsStateWithLifecycle(); val atlasKey by placesVm.atlasKey.collectAsStateWithLifecycle()
     val prefetchTo by placesVm.prefetchTarget.collectAsStateWithLifecycle()
     var sheet by remember { mutableStateOf<org.sworrl.beaconfix.data.db.PoiEntity?>(null) }
     var sharedPin by remember { mutableStateOf<PlacesOverlay.Pin?>(null) }
@@ -195,9 +196,9 @@ fun MapScreen(
         MapFocus.target.value = null
     }
     val map = mapRef
-    LaunchedEffect(map, style) {
+    LaunchedEffect(map, style, atlasUrl, atlasKey) {
         val m = map ?: return@LaunchedEffect
-        style?.let { styler.apply(m, it) }
+        style?.let { styler.apply(m, it, atlasUrl, atlasKey) }
         layers.attribution?.style = style
     }
     // follow: glide to a new position (or when following is switched back on), not on every redraw

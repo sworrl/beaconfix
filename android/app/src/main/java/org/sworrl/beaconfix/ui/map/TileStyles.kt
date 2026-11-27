@@ -131,13 +131,95 @@ object TileStyles {
         return lines
     }
 
-    fun source(key: String?): OnlineTileSourceBase = when (normalize(key)) {
-        TOPO -> OPEN_TOPO
-        SATELLITE -> ESRI_IMAGERY
-        SAT_CLARITY -> ESRI_CLARITY
-        SAT_USGS -> USGS_IMAGERY
-        SAT_VIIRS -> NASA_VIIRS
-        else -> TileSourceFactory.MAPNIK
+    fun source(key: String?, atlasBase: String = "", atlasKey: String = ""): OnlineTileSourceBase {
+        val normKey = normalize(key)
+        val cleanBase = atlasBase.trim().trimEnd('/')
+        if (cleanBase.isNotEmpty()) {
+            return atlasSource(normKey, cleanBase, atlasKey.trim())
+        }
+        return when (normKey) {
+            TOPO -> OPEN_TOPO
+            SATELLITE -> ESRI_IMAGERY
+            SAT_CLARITY -> ESRI_CLARITY
+            SAT_USGS -> USGS_IMAGERY
+            SAT_VIIRS -> NASA_VIIRS
+            else -> TileSourceFactory.MAPNIK
+        }
+    }
+
+    fun hybridOverlays(atlasBase: String = "", atlasKey: String = ""): List<OnlineTileSourceBase> {
+        val cleanBase = atlasBase.trim().trimEnd('/')
+        if (cleanBase.isEmpty()) return listOf(ESRI_ROADS, ESRI_LABELS)
+        val cleanKey = atlasKey.trim()
+        val cfgHash = "${cleanBase}|${cleanKey}".hashCode().toUInt().toString(16)
+        return listOf(
+            AtlasSource(
+                name = "AtlasRoads_$cfgHash",
+                base = cleanBase,
+                layer = "esri-transportation",
+                ext = "png",
+                apiKey = cleanKey,
+                copyright = "Roads © Esri, HERE, Garmin"
+            ),
+            AtlasSource(
+                name = "AtlasPlaces_$cfgHash",
+                base = cleanBase,
+                layer = "esri-places",
+                ext = "png",
+                apiKey = cleanKey,
+                copyright = "Labels © Esri"
+            )
+        )
+    }
+
+    private fun atlasSource(normKey: String, cleanBase: String, cleanKey: String): OnlineTileSourceBase {
+        val cfgHash = "${cleanBase}|${cleanKey}".hashCode().toUInt().toString(16)
+        return when (normKey) {
+            TOPO -> AtlasSource("AtlasTopo_$cfgHash", cleanBase, "opentopomap", "png", cleanKey,
+                copyright = "Map data: © OpenStreetMap contributors · OpenTopoMap (via Atlas)", maxZoom = 17)
+            SATELLITE -> AtlasSource("AtlasSat_$cfgHash", cleanBase, "esri-imagery", "jpg", cleanKey,
+                copyright = "Powered by Esri (via Atlas)")
+            SAT_CLARITY -> AtlasSource("AtlasClarity_$cfgHash", cleanBase, "esri-clarity", "jpg", cleanKey,
+                copyright = "Powered by Esri Clarity (via Atlas)")
+            SAT_USGS -> AtlasSource("AtlasUsgs_$cfgHash", cleanBase, "usgs-imagery", "jpg", cleanKey,
+                copyright = "Imagery: USGS National Map (via Atlas)", maxZoom = 16)
+            SAT_VIIRS -> AtlasSource("AtlasViirs_$cfgHash", cleanBase, "gibs-viirs-truecolor", "jpg", cleanKey,
+                withDate = true, copyright = "Imagery: NASA GIBS VIIRS (via Atlas)", maxZoom = 9)
+            else -> AtlasSource("AtlasStreets_$cfgHash", cleanBase, "esri-streets", "jpg", cleanKey,
+                copyright = "Map data: Esri Streets (via Atlas)")
+        }
+    }
+
+    internal class AtlasSource(
+        name: String,
+        private val base: String,
+        private val layer: String,
+        private val ext: String,
+        private val apiKey: String,
+        private val withDate: Boolean = false,
+        copyright: String,
+        maxZoom: Int = 19
+    ) : OnlineTileSourceBase(name, 0, maxZoom, 256, ".$ext", arrayOf(base), copyright) {
+        fun tileUrl(z: Int, x: Int, y: Int, viirsDay: String? = null): String {
+            val sb = StringBuilder(base).append("/tiles/").append(layer)
+                .append('/').append(z).append('/').append(x).append('/').append(y).append('.').append(ext)
+            var sep = '?'
+            if (withDate) {
+                val day = viirsDay ?: java.time.LocalDate.now(java.time.ZoneOffset.UTC).minusDays(1).toString()
+                sb.append(sep).append("t=").append(day)
+                sep = '&'
+            }
+            if (apiKey.isNotEmpty()) {
+                sb.append(sep).append("key=").append(java.net.URLEncoder.encode(apiKey, "UTF-8"))
+            }
+            return sb.toString()
+        }
+
+        override fun getTileURLString(pMapTileIndex: Long): String = tileUrl(
+            MapTileIndex.getZoom(pMapTileIndex),
+            MapTileIndex.getX(pMapTileIndex),
+            MapTileIndex.getY(pMapTileIndex)
+        )
     }
 
     private class EsriSource(name: String, base: String, copyright: String, maxZoom: Int = 19) : OnlineTileSourceBase(name, 0, maxZoom, 256, "", arrayOf(base), copyright) {
@@ -149,27 +231,30 @@ object TileStyles {
 /**
  * Applies a style to a MapView: sets the tile source (only when it changes), the dark colour filter, and, for
  * Satellite, puts the labels layer at the bottom of the overlay list (under every marker); any other style takes it
- * out again. Idempotent, so MapScreen calls it whenever the style changes. Owns the labels layer's tile provider;
+ * out again. Idempotent, so MapScreen calls it whenever the style or Atlas settings change. Owns the labels layer's tile provider;
  * [detach] releases it.
  */
 class TileStyler {
     private var overlays: List<TilesOverlay> = emptyList()       // roads, then place labels
     private var overlaysMap: MapView? = null
+    private var lastOverlayCfg: String? = null
 
-    fun apply(map: MapView, key: String?) {
+    fun apply(map: MapView, key: String?, atlasBase: String = "", atlasKey: String = "") {
         val k = TileStyles.normalize(key)
-        val src = TileStyles.source(k)
+        val src = TileStyles.source(k, atlasBase, atlasKey)
         if (map.tileProvider.tileSource.name() != src.name()) map.setTileSource(src)
         map.overlayManager.tilesOverlay.setColorFilter(if (k == TileStyles.DARK) TilesOverlay.INVERT_COLORS else null)
-        if (TileStyles.isSatellite(k)) overlaysFor(map).forEachIndexed { i, o -> if (!map.overlays.contains(o)) map.overlays.add(i, o) }
+        if (TileStyles.isSatellite(k)) overlaysFor(map, atlasBase, atlasKey).forEachIndexed { i, o -> if (!map.overlays.contains(o)) map.overlays.add(i, o) }
         else overlays.forEach { map.overlays.remove(it) }
         map.invalidate()
     }
 
-    private fun overlaysFor(map: MapView): List<TilesOverlay> {
-        if (overlays.isNotEmpty() && overlaysMap === map) return overlays
+    private fun overlaysFor(map: MapView, atlasBase: String, atlasKey: String): List<TilesOverlay> {
+        val cfg = "${atlasBase.trim().trimEnd('/')}|${atlasKey.trim()}"
+        if (overlays.isNotEmpty() && overlaysMap === map && lastOverlayCfg == cfg) return overlays
         detach()
-        overlays = listOf(TileStyles.ESRI_ROADS, TileStyles.ESRI_LABELS).map { src ->
+        lastOverlayCfg = cfg
+        overlays = TileStyles.hybridOverlays(atlasBase, atlasKey).map { src ->
             val provider = MapTileProviderBasic(map.context.applicationContext, src)
             provider.tileRequestCompleteHandlers.add(map.tileRequestCompleteHandler)
             TilesOverlay(provider, map.context).apply { loadingBackgroundColor = Color.TRANSPARENT; loadingLineColor = Color.TRANSPARENT }
@@ -182,6 +267,7 @@ class TileStyler {
     fun detach() {
         val l = overlays.ifEmpty { return }
         overlays = emptyList()
+        lastOverlayCfg = null
         l.forEach { runCatching { it.onDetach(overlaysMap) } }
         overlaysMap = null
     }

@@ -8,6 +8,7 @@
 #include <QPainterPath>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QThread>
 #include <QTimer>
@@ -56,22 +57,22 @@ QString TileSource::key(Layer l, int z, int x, int y)
                          : QStringLiteral("%1/%2/%3/%4").arg(int(l)).arg(z).arg(x).arg(y);
 }
 
-static QString atlasUrl(TileSource::Layer l, int z, int x, int y, const QString &vDate)
+static QString atlasUrl(const QString &base, TileSource::Layer l, int z, int x, int y, const QString &vDate)
 {
     switch (l) {
-    case TileSource::Roads:      return QStringLiteral("https://atlas.falcontechnix.com/tiles/esri-transportation/%1/%2/%3.png").arg(z).arg(x).arg(y);
-    case TileSource::Dem:        return QStringLiteral("https://atlas.falcontechnix.com/tiles/terrain-global/%1/%2/%3.png").arg(z).arg(x).arg(y);
+    case TileSource::Roads:      return QStringLiteral("%1/tiles/esri-transportation/%2/%3/%4.png").arg(base).arg(z).arg(x).arg(y);
+    case TileSource::Dem:        return QStringLiteral("%1/tiles/terrain-global/%2/%3/%4.png").arg(base).arg(z).arg(x).arg(y);
     case TileSource::Contours:   return {};
-    case TileSource::SatClarity: return QStringLiteral("https://atlas.falcontechnix.com/tiles/esri-clarity/%1/%2/%3.jpg").arg(z).arg(x).arg(y);
-    case TileSource::SatUsgs:    return QStringLiteral("https://atlas.falcontechnix.com/tiles/usgs-imagery/%1/%2/%3.jpg").arg(z).arg(x).arg(y);
-    case TileSource::SatViirs:   return QStringLiteral("https://atlas.falcontechnix.com/tiles/gibs-viirs-truecolor/%1/%2/%3.jpg?t=%4").arg(z).arg(x).arg(y).arg(vDate);
-    case TileSource::Labels:     return QStringLiteral("https://atlas.falcontechnix.com/tiles/esri-places/%1/%2/%3.png").arg(z).arg(x).arg(y);
-    case TileSource::Satellite:  return QStringLiteral("https://atlas.falcontechnix.com/tiles/esri-imagery/%1/%2/%3.jpg").arg(z).arg(x).arg(y);
-    case TileSource::Topo:       return QStringLiteral("https://atlas.falcontechnix.com/tiles/opentopomap/%1/%2/%3.png").arg(z).arg(x).arg(y);
+    case TileSource::SatClarity: return QStringLiteral("%1/tiles/esri-clarity/%2/%3/%4.jpg").arg(base).arg(z).arg(x).arg(y);
+    case TileSource::SatUsgs:    return QStringLiteral("%1/tiles/usgs-imagery/%2/%3/%4.jpg").arg(base).arg(z).arg(x).arg(y);
+    case TileSource::SatViirs:   return QStringLiteral("%1/tiles/gibs-viirs-truecolor/%2/%3/%4.jpg?t=%5").arg(base).arg(z).arg(x).arg(y).arg(vDate);
+    case TileSource::Labels:     return QStringLiteral("%1/tiles/esri-places/%2/%3/%4.png").arg(base).arg(z).arg(x).arg(y);
+    case TileSource::Satellite:  return QStringLiteral("%1/tiles/esri-imagery/%2/%3/%4.jpg").arg(base).arg(z).arg(x).arg(y);
+    case TileSource::Topo:       return QStringLiteral("%1/tiles/opentopomap/%2/%3/%4.png").arg(base).arg(z).arg(x).arg(y);
     case TileSource::Dark:
     case TileSource::Streets:    break;
     }
-    return QStringLiteral("https://atlas.falcontechnix.com/tiles/esri-streets/%1/%2/%3.jpg").arg(z).arg(x).arg(y);
+    return QStringLiteral("%1/tiles/esri-streets/%2/%3/%4.jpg").arg(base).arg(z).arg(x).arg(y);
 }
 
 // All keyless: OSM (Dark = OSM through nightMode()), Esri imagery + place labels, OpenTopoMap,
@@ -151,15 +152,27 @@ void TileSource::get(Layer l, int z, int x, int y, QObject *context, Done done)
     if (busy) return;
     if (l == Contours) { contourTile(z, x, y); return; }
 
-    QNetworkRequest req{QUrl(atlasUrl(l, z, x, y, viirsDate()))};
+    QString atlasBase = qEnvironmentVariable("BEACONFIX_ATLAS_URL").trimmed();
+    if (atlasBase.isEmpty())
+        atlasBase = QSettings().value(QStringLiteral("atlasUrl")).toString().trimmed();
+    while (atlasBase.endsWith(QLatin1Char('/'))) atlasBase.chop(1);
+
+    const QString primaryUrl = atlasBase.isEmpty()
+        ? upstreamUrl(l, z, x, y)
+        : atlasUrl(atlasBase, l, z, x, y, viirsDate());
+    const bool usingAtlas = !atlasBase.isEmpty() && !primaryUrl.isEmpty();
+
+    QNetworkRequest req{QUrl(primaryUrl)};
     req.setHeader(QNetworkRequest::UserAgentHeader, QString::fromLatin1(TILE_UA));
-    const QString atlasKey = qEnvironmentVariable("BEACONFIX_ATLAS_KEY").isEmpty()
-        ? QSettings().value(QStringLiteral("atlasKey")).toString()
-        : qEnvironmentVariable("BEACONFIX_ATLAS_KEY");
-    if (!atlasKey.isEmpty())
-        req.setRawHeader("X-Atlas-Key", atlasKey.toUtf8());
+    if (usingAtlas) {
+        const QString atlasKey = qEnvironmentVariable("BEACONFIX_ATLAS_KEY").isEmpty()
+            ? QSettings().value(QStringLiteral("atlasKey")).toString().trimmed()
+            : qEnvironmentVariable("BEACONFIX_ATLAS_KEY").trimmed();
+        if (!atlasKey.isEmpty())
+            req.setRawHeader("X-Atlas-Key", atlasKey.toUtf8());
+    }
     req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::PreferCache);
-    req.setTransferTimeout(15000);
+    req.setTransferTimeout(usingAtlas ? 15000 : 20000);
     QNetworkReply *rep = m_nam.get(req);
     m_replies.insert(k, rep);
     auto finishReply = [this, k, l](const QByteArray &body, QByteArray type) {
@@ -177,7 +190,7 @@ void TileSource::get(Layer l, int z, int x, int y, QObject *context, Done done)
             }, Qt::QueuedConnection);
         });
     };
-    connect(rep, &QNetworkReply::finished, this, [this, rep, k, l, z, x, y, finishReply] {
+    connect(rep, &QNetworkReply::finished, this, [this, rep, k, l, z, x, y, usingAtlas, finishReply] {
         rep->deleteLater();
         if (m_replies.value(k) != rep) return;          // cancelled (and k may belong to a newer request)
         m_replies.remove(k);
@@ -185,6 +198,7 @@ void TileSource::get(Layer l, int z, int x, int y, QObject *context, Done done)
             finishReply(rep->readAll(), rep->header(QNetworkRequest::ContentTypeHeader).toByteArray());
             return;
         }
+        if (!usingAtlas) { deliver(k, QImage()); return; }
         // Fallback to direct upstream URL if atlas is unreachable
         QNetworkRequest fbReq{QUrl(upstreamUrl(l, z, x, y))};
         fbReq.setHeader(QNetworkRequest::UserAgentHeader, QString::fromLatin1(TILE_UA));

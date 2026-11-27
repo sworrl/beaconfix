@@ -116,7 +116,9 @@ data class SettingsUi(
     val home: Set<String> = emptySet(),
     val routingOrsKey: String = "",
     val routingGraphhopperKey: String = "",
-    val routingProvider: String = "ors"
+    val routingProvider: String = "ors",
+    val atlasUrl: String = "",
+    val atlasKey: String = ""
 )
 
 @HiltViewModel
@@ -126,7 +128,8 @@ class SettingsViewModel @Inject constructor(private val prefs: Prefs, @Applicati
     fun setStatusNotification(v: Boolean) = viewModelScope.launch { prefs.setStatusNotification(v); if (v) runCatching { CollectorService.start(ctx) } else { CollectorService.stop(ctx); notifier.clear() }; widgets.refresh(renderMap = false) }
     val ui: StateFlow<SettingsUi> = combine<Any, SettingsUi>(
         prefs.collectorOn, prefs.collectIntervalSec, prefs.maxFixAccM, prefs.homePatterns,
-        prefs.routingOrsKey, prefs.routingGraphhopperKey, prefs.routingProvider
+        prefs.routingOrsKey, prefs.routingGraphhopperKey, prefs.routingProvider,
+        prefs.atlasUrl, prefs.atlasKey
     ) { a ->
         SettingsUi(
             a[0] as Boolean,
@@ -135,7 +138,9 @@ class SettingsViewModel @Inject constructor(private val prefs: Prefs, @Applicati
             @Suppress("UNCHECKED_CAST") (a[3] as Set<String>),
             a[4] as String,
             a[5] as String,
-            a[6] as String
+            a[6] as String,
+            a[7] as String,
+            a[8] as String
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SettingsUi())
     fun setCollector(on: Boolean) = viewModelScope.launch { prefs.setCollectorOn(on); CollectorService.ensure(ctx, prefs) }
@@ -147,6 +152,7 @@ class SettingsViewModel @Inject constructor(private val prefs: Prefs, @Applicati
     val doomBatteryMode: StateFlow<org.sworrl.beaconfix.data.DoomBatteryMode> = prefs.doomBatteryMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), org.sworrl.beaconfix.data.DoomBatteryMode.DEFAULT)
     fun setDoomBatteryMode(mode: org.sworrl.beaconfix.data.DoomBatteryMode) = viewModelScope.launch { prefs.setDoomBatteryMode(mode) }
     fun setRoutingProvider(provider: String) = viewModelScope.launch { prefs.setRoutingProvider(provider) }
+    fun setAtlas(url: String, key: String) = viewModelScope.launch { prefs.setAtlasUrl(url); prefs.setAtlasKey(key) }
 }
 
 @HiltViewModel

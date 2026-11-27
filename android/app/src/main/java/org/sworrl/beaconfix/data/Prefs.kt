@@ -68,6 +68,8 @@ class Prefs @Inject constructor(@ApplicationContext private val ctx: Context) {
         val routingGraphhopperKey = stringPreferencesKey("routing_graphhopper_key")
         val routingProvider = stringPreferencesKey("routing_provider")
         val doomBatteryMode = stringPreferencesKey("doom_battery_mode")
+        val atlasUrl = stringPreferencesKey("atlas_url")
+        val atlasKey = stringPreferencesKey("atlas_key")
     }
     val collectorOn: Flow<Boolean> = ctx.store.data.map { it[K.collectorOn] ?: false }
     val collectIntervalSec: Flow<Int> = ctx.store.data.map { it[K.collectInterval] ?: 60 }
@@ -186,6 +188,12 @@ class Prefs @Inject constructor(@ApplicationContext private val ctx: Context) {
     /** OG DOOM battery usage profile. */
     val doomBatteryMode: Flow<DoomBatteryMode> = ctx.store.data.map { DoomBatteryMode.fromId(it[K.doomBatteryMode]) }
     suspend fun setDoomBatteryMode(mode: DoomBatteryMode) = ctx.store.edit { it[K.doomBatteryMode] = mode.id }
+
+    /** Optional self-hosted Atlas local map server URL and X-Atlas-Key (github.com/sworrl/atlas). */
+    val atlasUrl: Flow<String> = ctx.store.data.map { it[K.atlasUrl] ?: "" }
+    suspend fun setAtlasUrl(url: String) = ctx.store.edit { it[K.atlasUrl] = url.trim().trimEnd('/') }
+    val atlasKey: Flow<String> = ctx.store.data.map { it[K.atlasKey] ?: "" }
+    suspend fun setAtlasKey(key: String) = ctx.store.edit { it[K.atlasKey] = key.trim() }
 
     companion object {
         val UNITS = setOf("auto", "metric", "imperial")

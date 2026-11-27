@@ -59,7 +59,7 @@ RainViewer (no key), Windy webcams/point forecast (optional key). Keys are store
 BeaconFix works standalone using public Open-Meteo, NWS, RainViewer, BeaconDB, Apple Wi-Fi, and OpenStreetMap APIs. When optional self-hosted suite services are configured in Settings (or via `%LOCALAPPDATA%\BeaconFix\lan-hosts.json`), it can also use:
 
 - **SpectraNode** (`GET /api/weather`, `GET /api/sensors`) for offline NOAA Weather Radio transcripts and a local fixed station anchor when GPS/Windows location is unavailable.
-- **Atlas** (`GET /tiles/...`, `/api/search`, `/api/health`, `/api/poi/...`, `/api/seed`) for local map tiles, search, and live POI publishing.
+- **[Atlas](https://github.com/sworrl/atlas)** (`GET /tiles/...`, `/api/search`, `/api/health`, `/api/poi/...`, `/api/seed`) for self-hosted local map tiles, search, local HTTP relay (`127.0.0.1:8641`), and live POI publishing. Configure **Atlas LAN URL** and optional `X-Atlas-Key` in Settings (leave blank for public Esri/OSM/Nominatim endpoints).
 - **Local hostname overrides (`%LOCALAPPDATA%\BeaconFix\lan-hosts.json`)**: keeps virtual-host names for TLS SNI while routing TCP directly to LAN IPs when local DNS does not resolve, and specifies the `homeSubnet` prefix used to detect when a laptop is physically on its home subnet instead of over VPN.
 
 Location fallback order: **manual fixed location, surveyed Wi-Fi site anchor, local AP cache, BeaconDB/Google/WiGLE/Apple Wi-Fi, configured SpectraNode LAN sensor anchor, Windows location, last known BeaconFix state, IP geolocation**. Windows location is guarded against outlier Wi-Fi/IP jumps, and any site can be pinned from the map via **Set fixed**.

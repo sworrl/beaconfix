@@ -41,6 +41,8 @@ class MapPlacesViewModel @Inject constructor(
     /** null until the saved value is read (the map keeps its current tiles meanwhile). */
     val style: StateFlow<String?> = prefs.mapStyle.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val filter: StateFlow<String?> = prefs.mapPoiFilter.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val atlasUrl: StateFlow<String> = prefs.atlasUrl.stateIn(viewModelScope, SharingStarted.Eagerly, "")
+    val atlasKey: StateFlow<String> = prefs.atlasKey.stateIn(viewModelScope, SharingStarted.Eagerly, "")
     /** The paired desktop that may be asked to prefetch tiles (control scope), or null. */
     val prefetchTarget: StateFlow<DesktopEntity?> = store.all()
         .map { list -> list.firstOrNull { it.paired && store.hasScope(it, "control") && store.token(it.id) != null } }

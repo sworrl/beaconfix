@@ -90,6 +90,50 @@ fun SettingsScreen(
             // edited here = the phone's list is newer than the desktop's: the next sync pushes it (needs control access)
             OutlinedButton(onClick = { vm.setHome(home); placesVm.markHomeDirty() }) { Text("Save") }
         }
+        InfoCard("Atlas local maps") {
+            Text(
+                "Optional self-hosted LAN/offline map server (github.com/sworrl/atlas). When configured, the Map screen pulls tiles from your Atlas server; leave blank for public Esri/OSM tiles.",
+                color = Slate,
+                style = MaterialTheme.typography.bodySmall
+            )
+            var atlasUrl by remember(ui.atlasUrl) { mutableStateOf(ui.atlasUrl) }
+            var atlasKey by remember(ui.atlasKey) { mutableStateOf(ui.atlasKey) }
+            OutlinedTextField(
+                value = atlasUrl,
+                onValueChange = { atlasUrl = it },
+                label = { Text("Atlas Base URL") },
+                placeholder = { Text("https://atlas.local or http://192.168.1.50:8080") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            OutlinedTextField(
+                value = atlasKey,
+                onValueChange = { atlasKey = it },
+                label = { Text("Atlas API Key (optional)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { vm.setAtlas(atlasUrl, atlasKey) }) { Text("Save") }
+                if (ui.atlasUrl.isNotBlank() || ui.atlasKey.isNotBlank()) {
+                    OutlinedButton(onClick = {
+                        atlasUrl = ""
+                        atlasKey = ""
+                        vm.setAtlas("", "")
+                    }) { Text("Clear") }
+                }
+                androidx.compose.material3.TextButton(onClick = {
+                    runCatching {
+                        ctx.startActivity(
+                            android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse("https://github.com/sworrl/atlas")
+                            )
+                        )
+                    }
+                }) { Text("Atlas GitHub") }
+            }
+        }
         InfoCard("Avoid ALPRs routing") {
             Text("Routes around camera detection zones using OpenRouteService or GraphHopper avoid polygons. API keys are free and kept only on this phone.", color = Slate, style = MaterialTheme.typography.bodySmall)
             var orsKey by remember(ui.routingOrsKey) { mutableStateOf(ui.routingOrsKey) }

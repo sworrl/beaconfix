@@ -68,7 +68,7 @@ public partial class MainWindow : Window
         }
         _service = new WeatherService(_settings, new WpfRadarImageDecoder(), WindowsLocationAsync, ResolveBeaconStateAsync);
         _service.Updated += Service_Updated;
-        _atlasRelay = new AtlasLocalRelay(() => _settings.AtlasUrl);
+        _atlasRelay = new AtlasLocalRelay(() => _settings.AtlasUrl, apiKeyProvider: () => _settings.AtlasKey);
         _taskbarWidget = new TaskbarWeatherWidget(
             _settings,
             OpenMainTab,

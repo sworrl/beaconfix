@@ -132,6 +132,7 @@ metre-level, and the map says so.
 | `tools/sign_firmware.py`, `tools/mesh_flash.py` | your firmware key, and signed images sent over the mesh |
 | `agent/` | the Pi agent ([docs/AGENT.md](docs/AGENT.md)) |
 | `lite/` | BeaconFix Lite ([lite/README.md](lite/README.md)) |
+| [Atlas](https://github.com/sworrl/atlas) | optional self-hosted local map, terrain, imagery, search, and POI server |
 | `tools/train-plate-detector/` | a clean (MIT code, CC BY data) pipeline to retrain the plate detector |
 
 ## How it gets a fix
@@ -318,6 +319,18 @@ streets, dark and topographic styles, road and label overlays, contours in feet 
 street-furniture scale (z23) with a metric/imperial scale bar, nearby beacons grouped into areas, a heat layer of
 everywhere you've been, and ALPR cameras with their field of view. [docs/WIDGET.md](docs/WIDGET.md).
 
+**Local mapping with [Atlas](https://github.com/sworrl/atlas):** BeaconFix can pull map tiles, search results,
+and POI layers from a self-hosted [Atlas](https://github.com/sworrl/atlas) instance on your LAN or VPN instead of
+hitting public tile servers directly. Leave the Atlas URL blank to keep direct public tiles; configure it once per
+platform when you run Atlas:
+- **Linux / Qt desktop**: set `BEACONFIX_ATLAS_URL` and optional `BEACONFIX_ATLAS_KEY` (or `atlasUrl` / `atlasKey` in
+  `QSettings`). Requests fall back to direct upstream tile URLs if Atlas is unreachable.
+- **Windows desktop**: set **Atlas LAN URL** and optional **Atlas key (`X-Atlas-Key`)** in Settings (`settings.json`
+  also works, plus optional `lan-hosts.json` host overrides). Powers map tiles, search (`AtlasSearch`), POI
+  publishing (`AtlasPublisher`), and the local `127.0.0.1:8641` relay (`AtlasLocalRelay`).
+- **Android app**: set **Atlas Base URL** and optional **Atlas API Key** under *Settings -> Atlas local maps* to route
+  base layers and hybrid road/label overlays through your Atlas server.
+
 **Beacon positions you can trust**: samples become places (per device), a grid posterior integrates out the unknown
 transmit power and path-loss exponent, a robust Levenberg–Marquardt fit refines it, and the covariance accounts for
 correlated shadowing, GPS error, per-device antenna differences and mirror ambiguity on one-sided data. Each estimate
@@ -385,6 +398,7 @@ devices, and to whom:
 | opt-in: a traffic-webcam still | the state 511 operator | the camera id |
 | opt-in, with your key | Mapillary | positions of the cameras you passed (for nearby street photos) |
 | opt-in, with your token | WiGLE, Telegram (your own bot) | BSSIDs one at a time, the alerts you chose |
+| opt-in, your own server | [Atlas](https://github.com/sworrl/atlas) | tile requests, local search, and POI updates instead of public servers |
 
 The LAN API only answers private addresses, only with a token, only from linked devices. The hub, if you run one, is
 yours, behind your VPN, with an end-to-end encrypted API.
