@@ -32,6 +32,7 @@ internal static class Program
         WifiLocatorParsingAndOverlap();
         WidgetViewCycleAndSettings();
         SnapshotExtendedFields();
+        TaskbarWidgetLayoutTests();
 
         Console.WriteLine();
         Console.WriteLine($"{_passed} passed, {_failed} failed");
@@ -498,6 +499,79 @@ internal static class Program
         Check(snap.Weather.Hourly.Count == 8, "8 hourly entries populated");
         Check(snap.Weather.Hourly[0].TempValue is not null, "HourEntry.TempValue populated");
         Check(snap.Weather.Hourly.Any(h => h.Snow), "HourEntry.Snow flagged for snowy hour");
+    }
+
+    private static void TaskbarWidgetLayoutTests()
+    {
+        static double MockMeasure(WidgetLayoutTier tier) => tier switch
+        {
+            WidgetLayoutTier.Full => 380.0,
+            WidgetLayoutTier.CompactFull => 330.0,
+            WidgetLayoutTier.NoEvent => 296.0,
+            WidgetLayoutTier.CompactNoEvent => 256.0,
+            WidgetLayoutTier.CoreOnly => 148.0,
+            WidgetLayoutTier.TempOnly => 78.0,
+            _ => 0.0,
+        };
+
+        // 1. Centered 3840x2400 @ 250% DPI with Start button at 880 px -> 334 DIPs free -> picks CompactFull
+        var tightSlot = TaskbarWidgetLayout.ComputeHorizontalSlot(0, 3840, 2.5, true, 880, null, null, 460);
+        Equal(25, tightSlot.SlotLeftPhys, "centered tight slot left");
+        Equal(860, tightSlot.SlotRightPhys, "centered tight slot right clears Start by 20px");
+        Near(334.0, tightSlot.AvailableDipWidth, "centered tight available DIP");
+        Check(tightSlot.UsedBarrierProbe && !tightSlot.AnchoredRight, "centered tight barrier probe flags");
+        var (tightTier, tightW) = TaskbarWidgetLayout.SelectTier(tightSlot.AvailableDipWidth, true, WidgetLayoutTier.Full, MockMeasure);
+        Equal(WidgetLayoutTier.CompactFull, tightTier, "tight slot drops Full to CompactFull");
+        Check(tightSlot.SlotLeftPhys + (int)Math.Round(tightW * 2.5) <= 860, "pill right edge clears Start button");
+
+        // 2. Centered plenty of room (Start at 1500 px) -> picks Full
+        var roomySlot = TaskbarWidgetLayout.ComputeHorizontalSlot(0, 3840, 2.5, true, 1500, null, null, 460);
+        Equal(1480, roomySlot.SlotRightPhys, "roomy slot right");
+        var (roomyTier, roomyW) = TaskbarWidgetLayout.SelectTier(roomySlot.AvailableDipWidth, true, WidgetLayoutTier.Full, MockMeasure);
+        Equal(WidgetLayoutTier.Full, roomyTier, "roomy slot picks Full");
+        Near(380.0, roomyW, "roomy slot keeps Full width");
+
+        // 3. Heavily crowded centered taskbar (Start at 500 px -> 182 DIPs) -> CoreOnly
+        var crowdedSlot = TaskbarWidgetLayout.ComputeHorizontalSlot(0, 3840, 2.5, true, 500, null, null, 460);
+        Near(182.0, crowdedSlot.AvailableDipWidth, "crowded slot available DIP");
+        var (crowdedTier, crowdedW) = TaskbarWidgetLayout.SelectTier(crowdedSlot.AvailableDipWidth, true, WidgetLayoutTier.CompactNoEvent, MockMeasure);
+        Equal(WidgetLayoutTier.CoreOnly, crowdedTier, "crowded slot collapses to CoreOnly");
+        Check(crowdedW <= crowdedSlot.AvailableDipWidth, "crowded width fits available slot");
+
+        // 4. Taskbar completely full (Start at 140 px -> 38 DIPs) -> Hidden
+        var fullSlot = TaskbarWidgetLayout.ComputeHorizontalSlot(0, 3840, 2.5, true, 140, null, null, 460);
+        Near(38.0, fullSlot.AvailableDipWidth, "full taskbar available DIP");
+        var (fullTier, fullW) = TaskbarWidgetLayout.SelectTier(fullSlot.AvailableDipWidth, true, WidgetLayoutTier.CoreOnly, MockMeasure);
+        Equal(WidgetLayoutTier.Hidden, fullTier, "full taskbar hides widget");
+        Near(0.0, fullW, "hidden tier width is 0");
+
+        // 5. Left-aligned taskbar with TrayNotifyWnd + rightmost task button
+        var leftSlot = TaskbarWidgetLayout.ComputeHorizontalSlot(0, 3840, 2.0, false, null, 3500, 1800, 460);
+        Check(leftSlot.AnchoredRight && leftSlot.UsedBarrierProbe, "left-aligned slot anchored right");
+        Equal(1816, leftSlot.SlotLeftPhys, "left-aligned slot starts 8 DIP after rightmost task button");
+        Equal(3488, leftSlot.SlotRightPhys, "left-aligned slot ends 6 DIP before tray");
+
+        // 6. Hysteresis prevents flicker at exact Full boundary when coming from CompactFull
+        var (stayCompactTier, _) = TaskbarWidgetLayout.SelectTier(382.0, true, WidgetLayoutTier.CompactFull, MockMeasure);
+        Equal(WidgetLayoutTier.CompactFull, stayCompactTier, "hysteresis holds CompactFull below Full+4 DIP");
+        var (upgradeTier, _) = TaskbarWidgetLayout.SelectTier(384.0, true, WidgetLayoutTier.CompactFull, MockMeasure);
+        Equal(WidgetLayoutTier.Full, upgradeTier, "hysteresis upgrades to Full at Full+4 DIP");
+
+        // 7. UIA bounds normalization (physical vs DIP coords, plus invalid rect rejection)
+        var physNorm = TaskbarWidgetLayout.NormalizeUiaHorizontalBounds(880, 2292, 980, 2388, 0, 2280, 3840, 2400, 2.5);
+        Check(physNorm is { LeftPhys: 880, RightPhys: 980 }, "physical UIA rect preserved");
+
+        var dipNorm = TaskbarWidgetLayout.NormalizeUiaHorizontalBounds(352, 916.8, 392, 955.2, 0, 2280, 3840, 2400, 2.5);
+        Check(dipNorm is { LeftPhys: 880, RightPhys: 980 }, "DIP UIA rect scaled to physical px");
+
+        var zeroTopPhys = TaskbarWidgetLayout.NormalizeUiaHorizontalBounds(880, 12, 980, 108, 0, 0, 3840, 120, 2.5);
+        Check(zeroTopPhys is { LeftPhys: 880, RightPhys: 980 }, "top-edge physical UIA rect preserved");
+
+        var offscreen = TaskbarWidgetLayout.NormalizeUiaHorizontalBounds(880, 400, 980, 500, 0, 2280, 3840, 2400, 2.5);
+        Check(offscreen is null, "off-taskbar UIA rect rejected");
+
+        var emptyRect = TaskbarWidgetLayout.NormalizeUiaHorizontalBounds(double.NaN, 2290, 900, 2380, 0, 2280, 3840, 2400, 2.5);
+        Check(emptyRect is null, "NaN UIA rect rejected");
     }
 
     private static string OmReply(long t0, int n, Dictionary<string, object>? overrides = null)

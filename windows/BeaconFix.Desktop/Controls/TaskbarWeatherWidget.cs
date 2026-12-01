@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -12,6 +13,7 @@ using BeaconFix.Core;
 using Microsoft.Win32;
 using Forms = System.Windows.Forms;
 using Shapes = System.Windows.Shapes;
+using Uia = System.Windows.Automation;
 
 namespace BeaconFix.Desktop.Controls;
 
@@ -78,6 +80,7 @@ public sealed class TaskbarWeatherWidget : IDisposable
     private readonly WinEventDelegate _winEventProc;
 
     private readonly Border _pillBorder;
+    private readonly Grid _iconWrap;
     private readonly WeatherIconControl _weatherIcon = new(28);
     private readonly Border _staleDot;
     private readonly TextBlock _tempText;
@@ -142,11 +145,24 @@ public sealed class TaskbarWeatherWidget : IDisposable
 
     private WidgetSnapshot? _lastSnapshot;
     private EventColumnMode _eventMode = EventColumnMode.None;
+    private bool _eventColumnAvailable;
+    private WidgetLayoutTier _activeLayoutTier = WidgetLayoutTier.Full;
+    private double _lastAvailableDipW = MaxPillDipWidth;
+    private double _sparklineRenderWidth = 140.0;
     private int _activeRightView;
     private long _lastCycleTick = Environment.TickCount64;
     private int _lastSolarMinute = -1;
     private IntPtr _hwnd;
     private IntPtr _trackedTaskbar;
+    private IntPtr _probedTaskbar;
+    private bool _probedCentered;
+    private int? _cachedStartLeftPhys;
+    private int? _cachedRightmostTaskRightPhys;
+    private int _probeInFlight;
+    private long _lastProbeTick;
+    private bool _probeDirty = true;
+    private bool _loggedBarrierProbe;
+    private long _lastTaskbarEventTick;
     private bool _hasRenderedFrame;
     private int _bmpW;
     private int _bmpH;
@@ -228,13 +244,13 @@ public sealed class TaskbarWeatherWidget : IDisposable
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var iconWrap = new Grid
+        _iconWrap = new Grid
         {
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 8, 0),
         };
         _weatherIcon.VerticalAlignment = VerticalAlignment.Center;
-        iconWrap.Children.Add(_weatherIcon);
+        _iconWrap.Children.Add(_weatherIcon);
         _staleDot = new Border
         {
             Visibility = Visibility.Collapsed,
@@ -248,8 +264,8 @@ public sealed class TaskbarWeatherWidget : IDisposable
             BorderBrush = BrushHex("#AA000000"),
             BorderThickness = new Thickness(0.6),
         };
-        iconWrap.Children.Add(_staleDot);
-        grid.Children.Add(iconWrap);
+        _iconWrap.Children.Add(_staleDot);
+        grid.Children.Add(_iconWrap);
 
         var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
 
@@ -996,6 +1012,10 @@ public sealed class TaskbarWeatherWidget : IDisposable
         _pushedDpi = 0;
         _lastLayoutScale = -1;
         _loggedPlacement = false;
+        _probeDirty = true;
+        _loggedBarrierProbe = false;
+        _cachedStartLeftPhys = null;
+        _cachedRightmostTaskRightPhys = null;
         RepositionAndZOrder();
 
         // Explorer / GPU mux switches often settle taskbar RECT & monitor DPI 250-900ms after DisplaySettingsChanged.
@@ -1190,14 +1210,35 @@ public sealed class TaskbarWeatherWidget : IDisposable
         UpdateViewDots();
         UpdateEventColumn(snapshot);
 
-        // Avoid repeating an alert or rain glyph beside temp if the event column already shows that exact signal.
-        if (w.Alerts.Count > 0 && _eventMode != EventColumnMode.Alert)
+        UpdatePillColors();
+        _hoverCard.UpdateSnapshot(snapshot);
+        _flyout.UpdateSnapshot(snapshot);
+        _hasRenderedFrame = false;
+        RepositionAndZOrder();
+    }
+
+    private void UpdateTopRowBadge(bool eventColumnShown)
+    {
+        if (_lastSnapshot is null)
+        {
+            _badgeText.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var w = _lastSnapshot.Weather;
+        if (w.Alerts.Count > 0 && !(eventColumnShown && _eventMode == EventColumnMode.Alert))
         {
             _badgeText.Visibility = Visibility.Visible;
             _badgeText.Foreground = BrushHex(_lightTheme ? "#B45309" : "#FDE047");
             _badgeText.Text = "⚠";
         }
-        else if (w.Rain.Level is "now" or "soon" && _eventMode != EventColumnMode.Rain)
+        else if (w.Frost.HasFreeze && !(eventColumnShown && _eventMode == EventColumnMode.Freeze))
+        {
+            _badgeText.Visibility = Visibility.Visible;
+            _badgeText.Foreground = BrushHex(_lightTheme ? "#0284C7" : "#7DD3FC");
+            _badgeText.Text = w.Frost.ActiveNow ? "❄Now" : "❄";
+        }
+        else if (w.Rain.Level is "now" or "soon" && !(eventColumnShown && _eventMode == EventColumnMode.Rain))
         {
             _badgeText.Visibility = Visibility.Visible;
             _badgeText.Foreground = BrushHex(_lightTheme ? "#0284C7" : "#7DD3FC");
@@ -1207,12 +1248,6 @@ public sealed class TaskbarWeatherWidget : IDisposable
         {
             _badgeText.Visibility = Visibility.Collapsed;
         }
-
-        UpdatePillColors();
-        _hoverCard.UpdateSnapshot(snapshot);
-        _flyout.UpdateSnapshot(snapshot);
-        _hasRenderedFrame = false;
-        RepositionAndZOrder();
     }
 
     private void UpdateTempTrendArrow(WeatherSnapshot w)
@@ -1329,7 +1364,8 @@ public sealed class TaskbarWeatherWidget : IDisposable
             _sparkPopText.Text = "";
         }
 
-        const double W = 140.0;
+        var W = _sparklineCanvas.Width > 0 && !double.IsNaN(_sparklineCanvas.Width) ? _sparklineCanvas.Width : 140.0;
+        _sparklineRenderWidth = W;
         const double H = 14.0;
         const double PadX = 3.0;
         const double PadY = 2.2;
@@ -1498,8 +1534,8 @@ public sealed class TaskbarWeatherWidget : IDisposable
         if (!_settings.WidgetShowEventColumn)
         {
             _eventMode = EventColumnMode.None;
-            _eventDivider.Visibility = Visibility.Collapsed;
-            _eventStack.Visibility = Visibility.Collapsed;
+            _eventColumnAvailable = false;
+            ApplyLayoutTier(_activeLayoutTier, _lastAvailableDipW);
             return;
         }
 
@@ -1515,8 +1551,7 @@ public sealed class TaskbarWeatherWidget : IDisposable
             _eventMode = EventColumnMode.Alert;
             var alert = w.Alerts[0];
             var critical = WeatherUnits.SeverityRank(alert.Severity) >= 3;
-            _eventDivider.Visibility = Visibility.Visible;
-            _eventStack.Visibility = Visibility.Visible;
+            _eventColumnAvailable = true;
             _eventAlertPath.Visibility = Visibility.Visible;
             _eventTopText.Text = ShortAlertEvent(alert.Event);
             _eventBottomText.Text = alert.Ends.Length > 0 ? $"to {alert.Ends}" : (string.IsNullOrWhiteSpace(alert.Severity) ? "Active" : alert.Severity);
@@ -1526,14 +1561,14 @@ public sealed class TaskbarWeatherWidget : IDisposable
             _eventAlertPath.Stroke = iconCol;
             _eventTopText.Foreground = BrushHex(_lightTheme ? "#0F172A" : (critical ? "#FEE2E2" : "#FEF3C7"));
             _eventBottomText.Foreground = BrushHex(_lightTheme ? (critical ? "#B91C1C" : "#B45309") : (critical ? "#FCA5A5" : "#FCD34D"));
+            ApplyLayoutTier(_activeLayoutTier, _lastAvailableDipW);
             return;
         }
 
         if (w.Frost.HasFreeze)
         {
             _eventMode = EventColumnMode.Freeze;
-            _eventDivider.Visibility = Visibility.Visible;
-            _eventStack.Visibility = Visibility.Visible;
+            _eventColumnAvailable = true;
             _eventCrystalPath.Visibility = Visibility.Visible;
 
             var dur = w.Frost.FreezeDurationHours > 0
@@ -1599,14 +1634,14 @@ public sealed class TaskbarWeatherWidget : IDisposable
                 _eventTopText.Foreground = BrushHex("#0F172A");
                 _eventBottomText.Foreground = BrushHex(w.Frost.HardFreeze ? "#4338CA" : "#0369A1");
             }
+            ApplyLayoutTier(_activeLayoutTier, _lastAvailableDipW);
             return;
         }
 
         if (w.Rain.Level is "now" or "soon" || maxPop6 >= 35)
         {
             _eventMode = EventColumnMode.Rain;
-            _eventDivider.Visibility = Visibility.Visible;
-            _eventStack.Visibility = Visibility.Visible;
+            _eventColumnAvailable = true;
             if (snowSoon) _eventCrystalPath.Visibility = Visibility.Visible;
             else _eventDropPath.Visibility = Visibility.Visible;
 
@@ -1651,6 +1686,7 @@ public sealed class TaskbarWeatherWidget : IDisposable
                 _eventBottomText.Text = string.IsNullOrWhiteSpace(w.Rain.Short) ? "Next 6h" : w.Rain.Short;
                 _eventBottomText.Foreground = BrushHex(colHex);
             }
+            ApplyLayoutTier(_activeLayoutTier, _lastAvailableDipW);
             return;
         }
 
@@ -1659,8 +1695,7 @@ public sealed class TaskbarWeatherWidget : IDisposable
         if (windMph >= 18 || gustMph >= 24)
         {
             _eventMode = EventColumnMode.Wind;
-            _eventDivider.Visibility = Visibility.Visible;
-            _eventStack.Visibility = Visibility.Visible;
+            _eventColumnAvailable = true;
             _eventWindArrow.Visibility = Visibility.Visible;
             if (cur.WindDeg is { } deg) _eventWindRotate.Angle = (deg + 180.0) % 360.0;
 
@@ -1672,14 +1707,14 @@ public sealed class TaskbarWeatherWidget : IDisposable
             _eventWindArrow.Stroke = BrushHex(_lightTheme ? "#D97706" : "#FBBF24");
             _eventTopText.Foreground = BrushHex(_lightTheme ? "#0F172A" : "#FEF3C7");
             _eventBottomText.Foreground = BrushHex(_lightTheme ? "#B45309" : "#FCD34D");
+            ApplyLayoutTier(_activeLayoutTier, _lastAvailableDipW);
             return;
         }
 
         if (cur.Aqi is >= 101)
         {
             _eventMode = EventColumnMode.Aqi;
-            _eventDivider.Visibility = Visibility.Visible;
-            _eventStack.Visibility = Visibility.Visible;
+            _eventColumnAvailable = true;
             _eventDot.Visibility = Visibility.Visible;
             var aqiHex = !string.IsNullOrWhiteSpace(cur.AqiColor) ? cur.AqiColor : "#FB923C";
             _eventDot.Background = BrushHex(aqiHex);
@@ -1688,14 +1723,14 @@ public sealed class TaskbarWeatherWidget : IDisposable
             _eventDivider.Background = BrushHex("#44FB923C");
             _eventTopText.Foreground = BrushHex(_lightTheme ? "#0F172A" : "#FED7AA");
             _eventBottomText.Foreground = BrushHex(_lightTheme ? "#C2410C" : "#FDBA74");
+            ApplyLayoutTier(_activeLayoutTier, _lastAvailableDipW);
             return;
         }
 
         if (w.IsDay && cur.Uv is >= 6)
         {
             _eventMode = EventColumnMode.Uv;
-            _eventDivider.Visibility = Visibility.Visible;
-            _eventStack.Visibility = Visibility.Visible;
+            _eventColumnAvailable = true;
             _eventDot.Visibility = Visibility.Visible;
             _eventDot.Background = BrushHex("#FB923C");
             _eventTopText.Text = $"UV {WeatherUnits.JsRound(cur.Uv.Value)}";
@@ -1703,12 +1738,13 @@ public sealed class TaskbarWeatherWidget : IDisposable
             _eventDivider.Background = BrushHex("#44FB923C");
             _eventTopText.Foreground = BrushHex(_lightTheme ? "#0F172A" : "#FED7AA");
             _eventBottomText.Foreground = BrushHex(_lightTheme ? "#C2410C" : "#FB923C");
+            ApplyLayoutTier(_activeLayoutTier, _lastAvailableDipW);
             return;
         }
 
         _eventMode = EventColumnMode.None;
-        _eventDivider.Visibility = Visibility.Collapsed;
-        _eventStack.Visibility = Visibility.Collapsed;
+        _eventColumnAvailable = false;
+        ApplyLayoutTier(_activeLayoutTier, _lastAvailableDipW);
     }
 
     private static string ShortAlertEvent(string eventName)
@@ -2193,6 +2229,8 @@ public sealed class TaskbarWeatherWidget : IDisposable
     {
         if (!_enabled || _disposed) return;
         if (eventType is 0x8017 or 0x8018 && idObject != 0) return;
+        if (eventType is 0x8004 or 0x800B)
+            _lastTaskbarEventTick = Environment.TickCount64;
         _dispatcher.BeginInvoke(RepositionAndZOrder, DispatcherPriority.Background);
     }
 
@@ -2235,29 +2273,78 @@ public sealed class TaskbarWeatherWidget : IDisposable
         var maxPhysH = Math.Max(20, tbHeight - (int)Math.Round(6 * scale));
         var minPhysH = Math.Min(maxPhysH, (int)Math.Round(28 * scale));
         var pillPhysH = Math.Clamp((int)Math.Round(PillDipHeight * scale), minPhysH, maxPhysH);
-        var pillDipW = MeasurePillDipWidth(scale, pillPhysH / scale);
-        var pillPhysW = Math.Min((int)Math.Round(pillDipW * scale), Math.Max(120, tbWidth / 2));
 
+        int pillPhysW;
         int screenPhysX;
         int screenPhysY;
         if (horizontalTaskbar)
         {
             screenPhysY = tb.Top + (tbHeight - pillPhysH) / 2;
-            if (IsTaskbarCentered())
-            {
-                screenPhysX = tb.Left + (int)Math.Round(10 * scale);
-            }
-            else
+            var isCentered = IsTaskbarCentered();
+            int? trayLeftPhys = null;
+            if (!isCentered)
             {
                 var tray = FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
-                if (tray != IntPtr.Zero && GetWindowRect(tray, out var trayRect) && trayRect.Left > tb.Left + pillPhysW + 40)
-                    screenPhysX = trayRect.Left - pillPhysW - (int)Math.Round(6 * scale);
-                else
-                    screenPhysX = tb.Right - pillPhysW - (int)Math.Round(150 * scale);
+                if (tray != IntPtr.Zero && GetWindowRect(tray, out var trayRect))
+                    trayLeftPhys = trayRect.Left;
             }
+
+            TriggerTaskbarBarrierProbeIfNeeded(taskbar, tb, scale, isCentered, trayLeftPhys);
+
+            var slot = TaskbarWidgetLayout.ComputeHorizontalSlot(
+                tb.Left,
+                tb.Right,
+                scale,
+                isCentered,
+                _cachedStartLeftPhys,
+                trayLeftPhys,
+                _cachedRightmostTaskRightPhys,
+                MaxPillDipWidth);
+
+            var (chosenTier, pillDipW) = TaskbarWidgetLayout.SelectTier(
+                slot.AvailableDipWidth,
+                _eventColumnAvailable,
+                _activeLayoutTier,
+                tier => MeasureTierDipWidth(tier, scale, pillPhysH / scale, slot.AvailableDipWidth));
+
+            if (chosenTier == WidgetLayoutTier.Hidden)
+            {
+                if (_activeLayoutTier != WidgetLayoutTier.Hidden)
+                {
+                    _activeLayoutTier = WidgetLayoutTier.Hidden;
+                    _lastAvailableDipW = slot.AvailableDipWidth;
+                }
+                HideSurface();
+                return;
+            }
+
+            if (chosenTier != _activeLayoutTier)
+            {
+                _activeLayoutTier = chosenTier;
+                _hasRenderedFrame = false;
+                _loggedPlacement = false;
+            }
+            _lastAvailableDipW = slot.AvailableDipWidth;
+            ApplyLayoutTier(chosenTier, slot.AvailableDipWidth);
+
+            var slotSpanPhys = Math.Max(1, slot.SlotRightPhys - slot.SlotLeftPhys);
+            pillPhysW = Math.Clamp((int)Math.Round(pillDipW * scale), 1, slotSpanPhys);
+            screenPhysX = slot.AnchoredRight ? (slot.SlotRightPhys - pillPhysW) : slot.SlotLeftPhys;
         }
         else
         {
+            var vertTier = _eventColumnAvailable ? WidgetLayoutTier.Full : WidgetLayoutTier.NoEvent;
+            if (vertTier != _activeLayoutTier)
+            {
+                _activeLayoutTier = vertTier;
+                _hasRenderedFrame = false;
+                _loggedPlacement = false;
+            }
+            var availVertDip = Math.Max(MinPillDipWidth, tbWidth / scale);
+            _lastAvailableDipW = availVertDip;
+            var pillDipW = MeasureTierDipWidth(vertTier, scale, pillPhysH / scale, availVertDip);
+            ApplyLayoutTier(vertTier, availVertDip);
+            pillPhysW = Math.Min((int)Math.Round(pillDipW * scale), Math.Max(60, tbWidth - (int)Math.Round(8 * scale)));
             screenPhysX = tb.Left + (tbWidth - pillPhysW) / 2;
             screenPhysY = tb.Bottom - pillPhysH - (int)Math.Round(8 * scale);
         }
@@ -2371,8 +2458,9 @@ public sealed class TaskbarWeatherWidget : IDisposable
             try
             {
                 var above = IsAboveWindow(_hwnd, taskbar);
+                var barrierX = (_cachedStartLeftPhys ?? _cachedRightmostTaskRightPhys)?.ToString(CultureInfo.InvariantCulture) ?? "none";
                 File.AppendAllText(Path.Combine(Path.GetTempPath(), "beaconfix-app.log"),
-                    $"{DateTimeOffset.Now:O} TaskbarWeatherWidget attached (owned-ulw): aboveTb={above} tb=({tb.Left},{tb.Top},{tb.Right},{tb.Bottom}) dpi={dpi} pos=({screenPhysX},{screenPhysY},{pillPhysW}x{pillPhysH}){Environment.NewLine}");
+                    $"{DateTimeOffset.Now:O} TaskbarWeatherWidget attached (owned-ulw): aboveTb={above} tb=({tb.Left},{tb.Top},{tb.Right},{tb.Bottom}) dpi={dpi} pos=({screenPhysX},{screenPhysY},{pillPhysW}x{pillPhysH}) tier={_activeLayoutTier} availDip={_lastAvailableDipW:0.#} barrierX={barrierX}{Environment.NewLine}");
             }
             catch { /* diagnostics */ }
         }
@@ -2531,13 +2619,227 @@ public sealed class TaskbarWeatherWidget : IDisposable
             InvalidateSubtreeLayout(VisualTreeHelper.GetChild(node, i));
     }
 
-    private double MeasurePillDipWidth(double scale, double dipH)
+    private void TriggerTaskbarBarrierProbeIfNeeded(IntPtr taskbar, RECT tb, double scale, bool isCentered, int? trayLeftPhys)
+    {
+        if (_probedTaskbar != taskbar || _probedCentered != isCentered)
+        {
+            _probedTaskbar = taskbar;
+            _probedCentered = isCentered;
+            _cachedStartLeftPhys = null;
+            _cachedRightmostTaskRightPhys = null;
+            _probeDirty = true;
+        }
+
+        var now = Environment.TickCount64;
+        var eventSettled = _lastTaskbarEventTick > _lastProbeTick &&
+                           now - _lastTaskbarEventTick >= 280 &&
+                           now - _lastProbeTick >= 350;
+        var periodicDue = now - _lastProbeTick >= 1500;
+        if (!_probeDirty && !eventSettled && !periodicDue)
+            return;
+
+        if (Interlocked.CompareExchange(ref _probeInFlight, 1, 0) != 0)
+            return;
+
+        _probeDirty = false;
+        _lastProbeTick = now;
+
+        _ = Task.Run(() =>
+        {
+            int? startLeft = null;
+            int? rightmostTaskRight = null;
+            string? probeErr = null;
+            try
+            {
+                var root = Uia.AutomationElement.FromHandle(taskbar);
+                if (root is not null)
+                {
+                    if (isCentered)
+                    {
+                        var startEl = root.FindFirst(
+                            Uia.TreeScope.Descendants,
+                            new Uia.PropertyCondition(Uia.AutomationElement.AutomationIdProperty, "StartButton"));
+                        if (startEl is null)
+                        {
+                            startEl = root.FindFirst(
+                                Uia.TreeScope.Descendants,
+                                new Uia.AndCondition(
+                                    new Uia.PropertyCondition(Uia.AutomationElement.ControlTypeProperty, Uia.ControlType.Button),
+                                    new Uia.PropertyCondition(Uia.AutomationElement.NameProperty, "Start")));
+                        }
+
+                        if (startEl is not null)
+                        {
+                            var br = startEl.Current.BoundingRectangle;
+                            var norm = TaskbarWidgetLayout.NormalizeUiaHorizontalBounds(
+                                br.Left, br.Top, br.Right, br.Bottom,
+                                tb.Left, tb.Top, tb.Right, tb.Bottom, scale);
+                            if (norm is { } nb)
+                                startLeft = nb.LeftPhys;
+                        }
+                    }
+                    else
+                    {
+                        var maxRightLimit = trayLeftPhys is { } tl
+                            ? tl - 4
+                            : tb.Right - (int)Math.Round(120 * scale);
+                        var buttons = root.FindAll(
+                            Uia.TreeScope.Descendants,
+                            new Uia.PropertyCondition(Uia.AutomationElement.ControlTypeProperty, Uia.ControlType.Button));
+                        for (var i = 0; i < buttons.Count; i++)
+                        {
+                            try
+                            {
+                                var br = buttons[i].Current.BoundingRectangle;
+                                var norm = TaskbarWidgetLayout.NormalizeUiaHorizontalBounds(
+                                    br.Left, br.Top, br.Right, br.Bottom,
+                                    tb.Left, tb.Top, tb.Right, tb.Bottom, scale);
+                                if (norm is { } nb && nb.RightPhys < maxRightLimit)
+                                {
+                                    if (rightmostTaskRight is null || nb.RightPhys > rightmostTaskRight.Value)
+                                        rightmostTaskRight = nb.RightPhys;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
+                if (isCentered && startLeft is null)
+                {
+                    var startHwnd = FindWindowEx(taskbar, IntPtr.Zero, "Start", null);
+                    if (startHwnd != IntPtr.Zero && GetWindowRect(startHwnd, out var sr))
+                    {
+                        var norm = TaskbarWidgetLayout.NormalizeUiaHorizontalBounds(
+                            sr.Left, sr.Top, sr.Right, sr.Bottom,
+                            tb.Left, tb.Top, tb.Right, tb.Bottom, scale);
+                        if (norm is { } nb)
+                            startLeft = nb.LeftPhys;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                probeErr = ex.GetType().Name + ": " + ex.Message;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _probeInFlight, 0);
+            }
+
+            if (_disposed || !_enabled) return;
+            _ = _dispatcher.BeginInvoke(() =>
+            {
+                if (_disposed || !_enabled || _probedTaskbar != taskbar || _probedCentered != isCentered)
+                    return;
+
+                var changed = false;
+                if (isCentered)
+                {
+                    if (startLeft is { } s &&
+                        (_cachedStartLeftPhys is null || Math.Abs(_cachedStartLeftPhys.Value - s) >= 2))
+                    {
+                        _cachedStartLeftPhys = s;
+                        changed = true;
+                    }
+                }
+                else
+                {
+                    if (rightmostTaskRight is { } r &&
+                        (_cachedRightmostTaskRightPhys is null || Math.Abs(_cachedRightmostTaskRightPhys.Value - r) >= 2))
+                    {
+                        _cachedRightmostTaskRightPhys = r;
+                        changed = true;
+                    }
+                }
+
+                if (changed)
+                {
+                    _loggedPlacement = false;
+                    RepositionAndZOrder();
+                }
+
+                if (changed || !_loggedBarrierProbe)
+                {
+                    _loggedBarrierProbe = true;
+                    try
+                    {
+                        var bx = (isCentered ? _cachedStartLeftPhys : _cachedRightmostTaskRightPhys)?.ToString(CultureInfo.InvariantCulture) ?? "none";
+                        var errPart = probeErr is not null ? $" err={probeErr}" : "";
+                        File.AppendAllText(Path.Combine(Path.GetTempPath(), "beaconfix-app.log"),
+                            $"{DateTimeOffset.Now:O} TaskbarWeatherWidget barrier probe: centered={isCentered} barrierX={bx} tier={_activeLayoutTier} availDip={_lastAvailableDipW:0.#} pos=({_lastPosX},{_lastPosY},{_bmpW}x{_bmpH}){errPart}{Environment.NewLine}");
+                    }
+                    catch { }
+                }
+            }, DispatcherPriority.Background);
+        });
+    }
+
+    private void ApplyLayoutTier(WidgetLayoutTier tier, double availableDipW)
+    {
+        var effectiveTier = tier == WidgetLayoutTier.Hidden ? WidgetLayoutTier.TempOnly : tier;
+        var isCompact = effectiveTier is WidgetLayoutTier.CompactFull or WidgetLayoutTier.CompactNoEvent;
+        var showEvent = _eventColumnAvailable && effectiveTier is WidgetLayoutTier.Full or WidgetLayoutTier.CompactFull;
+        var showRightDeck = effectiveTier is WidgetLayoutTier.Full or WidgetLayoutTier.CompactFull or WidgetLayoutTier.NoEvent or WidgetLayoutTier.CompactNoEvent;
+        var showCondition = effectiveTier != WidgetLayoutTier.TempOnly;
+
+        _pillBorder.Padding = (isCompact || !showRightDeck)
+            ? new Thickness(6, 3, 6, 3)
+            : new Thickness(8, 3, 10, 3);
+        _iconWrap.Margin = (isCompact || !showRightDeck)
+            ? new Thickness(0, 0, 5, 0)
+            : new Thickness(0, 0, 8, 0);
+
+        _dividerLine.Margin = isCompact
+            ? new Thickness(6, 0, 6, 0)
+            : new Thickness(9, 0, 9, 0);
+        _dividerLine.Visibility = showRightDeck ? Visibility.Visible : Visibility.Collapsed;
+
+        _rightDeckContainer.Visibility = showRightDeck ? Visibility.Visible : Visibility.Collapsed;
+        _rightDeckContainer.MinWidth = isCompact ? 114 : 148;
+        _rangeTrack.MinWidth = isCompact ? 18 : 28;
+        _solarTrack.MinWidth = isCompact ? 18 : SolarBarMinDipWidth;
+        _windMainText.MaxWidth = isCompact ? 108 : 136;
+        _windSubText.MaxWidth = isCompact ? 104 : 132;
+        _locTitleText.MaxWidth = isCompact ? 108 : 136;
+        _locSubText.MaxWidth = isCompact ? 114 : 144;
+
+        var targetSparkW = isCompact ? 112.0 : 140.0;
+        if (Math.Abs(_sparklineCanvas.Width - targetSparkW) > 0.5)
+            _sparklineCanvas.Width = targetSparkW;
+        if (_lastSnapshot is not null && Math.Abs(_sparklineRenderWidth - targetSparkW) > 0.5)
+            UpdateSparklineView(_lastSnapshot);
+
+        _eventDivider.Margin = isCompact
+            ? new Thickness(5.5, 0, 5.5, 0)
+            : new Thickness(8.5, 0, 8.5, 0);
+        _eventDivider.Visibility = showEvent ? Visibility.Visible : Visibility.Collapsed;
+        _eventStack.Visibility = showEvent ? Visibility.Visible : Visibility.Collapsed;
+        _eventTopText.MaxWidth = isCompact ? 76 : 86;
+        _eventBottomText.MaxWidth = isCompact ? 82 : 96;
+
+        _conditionText.Visibility = showCondition ? Visibility.Visible : Visibility.Collapsed;
+        _conditionText.MaxWidth = effectiveTier == WidgetLayoutTier.CoreOnly
+            ? Math.Clamp(availableDipW - 58, 52, 136)
+            : (isCompact ? 96 : 136);
+
+        UpdateTopRowBadge(showEvent);
+    }
+
+    private double MeasureTierDipWidth(WidgetLayoutTier tier, double scale, double dipH, double availableDipW)
     {
         ApplyRootDpiAndInvalidateIfNeeded(scale);
+        ApplyLayoutTier(tier, availableDipW);
         _pillBorder.Width = double.NaN;
         _pillBorder.Height = dipH;
         _pillBorder.Measure(new Size(MaxPillDipWidth, dipH));
-        return Math.Clamp(Math.Ceiling(_pillBorder.DesiredSize.Width), MinPillDipWidth, MaxPillDipWidth);
+        var measured = Math.Ceiling(_pillBorder.DesiredSize.Width);
+        if (tier is WidgetLayoutTier.Full or WidgetLayoutTier.CompactFull or WidgetLayoutTier.NoEvent or WidgetLayoutTier.CompactNoEvent &&
+            availableDipW >= MinPillDipWidth)
+        {
+            return Math.Clamp(measured, MinPillDipWidth, MaxPillDipWidth);
+        }
+        return Math.Clamp(measured, 48.0, MaxPillDipWidth);
     }
 
     private void UpdatePillColors()
@@ -2593,6 +2895,7 @@ public sealed class TaskbarWeatherWidget : IDisposable
             SetHorizonIconColor(_sunsetArc, _sunsetStroke, _lightTheme ? ColorFromHex("#EA580C") : ColorFromHex("#FB923C"));
             _sunriseText.Foreground = _lightTheme ? BrushHex("#334155") : BrushHex("#E2E8F0");
             _sunsetText.Foreground = _lightTheme ? BrushHex("#334155") : BrushHex("#CBD5E1");
+            ApplyLayoutTier(_activeLayoutTier, _lastAvailableDipW);
             return;
         }
 
