@@ -1,0 +1,20 @@
+[package]
+name = "beaconfix-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BeaconFix headless Rust node speaking BFS4 post-quantum API (and BFS3 compat) over direct HTTPS."
+
+[[bin]]
+name = "beaconfix-node"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+beaconfix-crypto = { path = "../beaconfix-crypto" }
+chrono.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

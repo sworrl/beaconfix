@@ -1,8 +1,5 @@
 package org.sworrl.beaconfix.ui.screens
 
-import android.annotation.SuppressLint
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -61,24 +58,13 @@ import org.sworrl.beaconfix.ui.theme.Green
 import org.sworrl.beaconfix.ui.theme.Orange
 import org.sworrl.beaconfix.ui.theme.Red
 import org.sworrl.beaconfix.ui.theme.Slate
+import org.sworrl.beaconfix.ui.weather.NativeRadarPane
 import org.sworrl.beaconfix.weather.PressureTrend
 import org.sworrl.beaconfix.weather.SunMoonInfo
 import org.sworrl.beaconfix.weather.WeatherMath
 import org.sworrl.beaconfix.weather.WeatherReport
 import org.sworrl.beaconfix.weather.WeatherViewModel
 import kotlin.math.abs
-
-private val RADAR_LAYERS = listOf(
-    "radar" to "Radar",
-    "satellite" to "Satellite",
-    "wind" to "Wind",
-    "gust" to "Gusts",
-    "temp" to "Temp",
-    "rain" to "Rain",
-    "snowAccu" to "Snow",
-    "clouds" to "Clouds",
-    "pressure" to "Pressure"
-)
 
 @Composable
 fun WeatherScreen(vm: WeatherViewModel = hiltViewModel()) {
@@ -123,12 +109,9 @@ fun WeatherScreen(vm: WeatherViewModel = hiltViewModel()) {
                     .fillMaxHeight()
                     .padding(top = 8.dp, end = 12.dp, bottom = 12.dp)
             ) {
-                WindyRadarPane(
+                NativeRadarPane(
                     lat = report.lat,
                     lon = report.lon,
-                    imperial = imperial,
-                    selectedOverlay = ui.radarOverlay,
-                    onSelectOverlay = vm::selectRadarOverlay,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -149,12 +132,9 @@ fun WeatherScreen(vm: WeatherViewModel = hiltViewModel()) {
                     WeatherForecastPane(report, ui.loading, ui.error, imperial, ui.clock24) { vm.refresh(true) }
                 }
             } else {
-                WindyRadarPane(
+                NativeRadarPane(
                     lat = report.lat,
                     lon = report.lon,
-                    imperial = imperial,
-                    selectedOverlay = ui.radarOverlay,
-                    onSelectOverlay = vm::selectRadarOverlay,
                     modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             }
@@ -459,65 +439,6 @@ fun SolarProgressBar(sunMoon: SunMoonInfo, clock24: Boolean) {
         }
         val dayLen = if (sunMoon.dayLengthMinutes > 0) "${sunMoon.dayLengthMinutes / 60}h ${sunMoon.dayLengthMinutes % 60}m daylight" else sunMoon.polar
         Text("$dayLen · ${sunMoon.moonName} (${sunMoon.moonIlluminationPct}% lit)", color = Slate, style = MaterialTheme.typography.labelSmall)
-    }
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun WindyRadarPane(
-    lat: Double,
-    lon: Double,
-    imperial: Boolean,
-    selectedOverlay: String,
-    onSelectOverlay: (String) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    var reloadNonce by remember { mutableIntStateOf(0) }
-    var lastLoadedUrl by remember { mutableStateOf("") }
-    val url = remember(lat, lon, imperial, selectedOverlay, reloadNonce) {
-        WeatherMath.windyEmbedUrl(lat, lon, zoom = 8, imperial = imperial, overlay = selectedOverlay)
-    }
-
-    Column(modifier = modifier) {
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            for ((key, label) in RADAR_LAYERS) {
-                FilterChip(
-                    selected = selectedOverlay == key,
-                    onClick = { onSelectOverlay(key) },
-                    label = { Text(label) }
-                )
-            }
-            TextButton(onClick = { reloadNonce++ }) { Text("Reload") }
-        }
-        Surface(
-            modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)),
-            shape = RoundedCornerShape(12.dp),
-            color = Color(0xFF0B1322)
-        ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        setBackgroundColor(android.graphics.Color.rgb(11, 19, 34))
-                        webViewClient = WebViewClient()
-                        lastLoadedUrl = url
-                        loadUrl(url)
-                    }
-                },
-                update = { web ->
-                    if (lastLoadedUrl != url) {
-                        lastLoadedUrl = url
-                        web.loadUrl(url)
-                    }
-                }
-            )
-        }
     }
 }
 

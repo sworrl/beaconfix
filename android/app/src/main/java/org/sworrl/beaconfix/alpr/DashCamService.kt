@@ -79,6 +79,7 @@ class DashCamService : LifecycleService() {
     @Inject lateinit var livePasses: org.sworrl.beaconfix.sightings.LivePassTracker
     @Inject lateinit var passFrames: org.sworrl.beaconfix.sightings.DashFrameBuffer
     @Inject lateinit var prefs: org.sworrl.beaconfix.data.Prefs
+    @Inject lateinit var batteryTelemetry: org.sworrl.beaconfix.battery.BatteryTelemetryEngine
     @Volatile private var privateInspection = false
     @Volatile private var doomMode = org.sworrl.beaconfix.data.DoomBatteryMode.DEFAULT
 
@@ -372,6 +373,7 @@ class DashCamService : LifecycleService() {
                 lastBurstAt = now
                 val frame = YuvFrame(img, rot, planes)
                 val out = p.burst(frame, FrameContext(wall, lastLoc, freshState()), hotlist.matcher, windows, options(step, img))
+                batteryTelemetry.recordAlprFrame()
                 handle(out, "${frame.width}×${frame.height}", now, burst = true, step = step)
                 return
             }
@@ -381,6 +383,7 @@ class DashCamService : LifecycleService() {
             shutter.speedMps = lastLoc?.takeIf { it.hasSpeed() }?.speed ?: 0f
             shutter.onLuma(frame.meanLuma())
             val out = p.process(frame, FrameContext(wall, lastLoc, freshState()), hotlist.matcher, options(step, img))
+            batteryTelemetry.recordAlprFrame()
             handle(out, "${frame.width}×${frame.height}", now, step = step)
             // a camera is near: keep this analysed frame for the pass's images (memory only, ~3 s; docs/SIGHTINGS.md §3.3)
             if (passFrames.wants(System.currentTimeMillis())) {

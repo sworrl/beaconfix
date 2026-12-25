@@ -31,10 +31,13 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.window.core.layout.WindowWidthSizeClass
 import org.sworrl.beaconfix.ui.Chip
+import org.sworrl.beaconfix.ui.DoomBatteryChip
 import org.sworrl.beaconfix.ui.EmptyState
 import org.sworrl.beaconfix.ui.Emergency
 import org.sworrl.beaconfix.ui.InfoCard
 import org.sworrl.beaconfix.ui.KeyValue
+import org.sworrl.beaconfix.ui.LiveStatusDot
+import org.sworrl.beaconfix.ui.MetricTile
 import org.sworrl.beaconfix.ui.Permissions
 import org.sworrl.beaconfix.ui.SystemHealthCard
 import org.sworrl.beaconfix.ui.Units
@@ -49,6 +52,7 @@ import org.sworrl.beaconfix.ui.theme.Cyan
 import org.sworrl.beaconfix.ui.theme.Gold
 import org.sworrl.beaconfix.ui.theme.Green
 import org.sworrl.beaconfix.ui.theme.Magenta
+import org.sworrl.beaconfix.ui.theme.Orange
 import org.sworrl.beaconfix.ui.theme.Red
 import org.sworrl.beaconfix.ui.theme.Slate
 import org.sworrl.beaconfix.ui.vm.HomeViewModel
@@ -65,6 +69,8 @@ fun HomeScreen(
     onHelp: () -> Unit = {},
     onMap: () -> Unit = {},
     onWeather: () -> Unit = {},
+    onDoom: () -> Unit = {},
+    onHub: () -> Unit = {},
     vm: HomeViewModel = hiltViewModel(),
     live: LiveViewModel = hiltViewModel(),
     weatherVm: WeatherViewModel = hiltViewModel()
@@ -73,6 +79,9 @@ fun HomeScreen(
     val refreshing by live.refreshing.collectAsStateWithLifecycle()
     val weatherUi by weatherVm.ui.collectAsStateWithLifecycle()
     val imperial by Units.state.collectAsStateWithLifecycle()
+    val doomMode by live.doomBatteryMode.collectAsStateWithLifecycle()
+    val batteryState by live.batteryState.collectAsStateWithLifecycle()
+    val hubStatus by live.hubStatus.collectAsStateWithLifecycle()
     val expanded = currentWindowAdaptiveInfo().windowSizeClass.windowWidthSizeClass == WindowWidthSizeClass.EXPANDED
     val ctx = LocalContext.current
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r -> if (r.values.all { it }) vm.toggleCollector(true) }
@@ -168,9 +177,59 @@ fun HomeScreen(
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) { Text("BeaconFix", style = MaterialTheme.typography.headlineMedium); Text("Wi-Fi beacons, mapped as you move", color = Slate) }
-            TextButton(onClick = { live.refresh(); weatherVm.refresh(true) }) { Text(if (refreshing || weatherUi.loading) "…" else "↻") }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("BeaconFix", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                Text("Native Android | Rust PQ Core", color = Slate, style = MaterialTheme.typography.labelSmall)
+            }
+            DoomBatteryChip(
+                mode = doomMode,
+                powerMw = batteryState.powerMw,
+                onClick = onDoom,
+                modifier = Modifier.padding(end = 4.dp),
+            )
+            TextButton(onClick = { live.refresh(); weatherVm.refresh(true) }) { Text(if (refreshing || weatherUi.loading) "..." else "Sync") }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LiveStatusDot(active = phone.fix != null, color = Green, label = if (phone.fix != null) "GPS LOCK" else "NO FIX")
+            val hubCfg = hubStatus.config
+            LiveStatusDot(
+                active = hubCfg != null,
+                color = if (hubCfg?.isQuantumSafe == true) Cyan else Gold,
+                label = when {
+                    hubCfg == null -> "HUB OFF"
+                    hubCfg.isQuantumSafe -> "PQ BFS4"
+                    else -> "BFS3"
+                },
+            )
+            LiveStatusDot(active = ui.collectorOn, color = Green, label = if (ui.collectorOn) "COLLECTING" else "PAUSED")
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MetricTile("Beacons", "${ui.aps}", Cyan, "${ui.positioned} placed", Modifier.weight(1f))
+            MetricTile("Queued", "${ui.unsynced}", if (ui.unsynced > 0) Gold else Green, "${ui.obs} obs", Modifier.weight(1f))
+            MetricTile("Power", if (batteryState.powerMw > 0) "%.0f mW".format(batteryState.powerMw) else "${batteryState.levelPct}%", Orange, doomMode.tag, Modifier.weight(1f))
+        }
+        InfoCard("Hub Reporting") {
+            val cfg = hubStatus.config
+            if (cfg == null) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Not enrolled with a Hub yet. Direct HTTPS BFS4 needs no VPN.", color = Slate, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    OutlinedButton(onClick = onHub) { Text("Enroll") }
+                }
+            } else {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(Modifier.weight(1f)) {
+                        Text(if (cfg.isQuantumSafe) "BFS4 Post-Quantum (VPN-less)" else "BFS3 Legacy", fontWeight = FontWeight.SemiBold, color = if (cfg.isQuantumSafe) Cyan else Gold)
+                        Text(cfg.url, color = Slate, style = MaterialTheme.typography.bodySmall)
+                        Text("Last sync: ${ago(hubStatus.lastSyncAt)}", color = Slate, style = MaterialTheme.typography.labelSmall)
+                    }
+                    OutlinedButton(onClick = onHub) { Text("Open") }
+                }
+            }
         }
         if (expanded) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {

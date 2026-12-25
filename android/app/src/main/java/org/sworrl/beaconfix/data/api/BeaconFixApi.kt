@@ -99,6 +99,10 @@ interface BeaconFixApi {
     // routing & blind-spot inspection unseen (docs/SIGHTINGS.md §8, §9)
     @POST("api/v1/route/inspect") suspend fun routeInspect(@Header("Authorization") auth: String, @Body body: JsonObject): Response<JsonObject>
     @POST("api/v1/db/import") suspend fun dbImport(@Header("Authorization") auth: String, @Query("name") name: String, @Body body: RequestBody): Response<JsonObject>
+    // test networks & RF security auditor (src/apiserver.cpp)
+    @GET("api/v1/test-networks") suspend fun testNetworks(@Header("Authorization") auth: String): Response<JsonObject>
+    @POST("api/v1/test-networks/run") suspend fun runTestNetworks(@Header("Authorization") auth: String, @Body body: JsonObject): Response<JsonObject>
+    @POST("api/v1/test-networks/config") suspend fun configTestNetworks(@Header("Authorization") auth: String, @Body body: JsonObject): Response<JsonObject>
 }
 
 object ApiFactory {

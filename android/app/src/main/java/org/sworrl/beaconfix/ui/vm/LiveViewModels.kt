@@ -48,7 +48,7 @@ data class PhoneFix(val fix: FixEntity? = null, val place: String = "", val coun
 @HiltViewModel
 class LiveViewModel @Inject constructor(
     private val live: DesktopLive,
-    db: AppDatabase,
+    private val db: AppDatabase,
     val status: CollectorStatus,
     private val prefs: Prefs,
     @ApplicationContext private val ctx: Context,
@@ -56,7 +56,10 @@ class LiveViewModel @Inject constructor(
     val ranging: org.sworrl.beaconfix.ranging.RangingRepository,
     private val motion: org.sworrl.beaconfix.collector.MotionDetector,
     val snapper: org.sworrl.beaconfix.route.RoadSnapper,
-    val locationSource: org.sworrl.beaconfix.collector.LocationSource
+    val locationSource: org.sworrl.beaconfix.collector.LocationSource,
+    private val hubClient: org.sworrl.beaconfix.net.HubClient,
+    private val hubStore: org.sworrl.beaconfix.net.HubStore,
+    private val batteryEngine: org.sworrl.beaconfix.battery.BatteryTelemetryEngine,
 ) : ViewModel() {
     val ranges: StateFlow<Map<String, org.sworrl.beaconfix.ranging.RangeSession>> = ranging.sessions
     /** local refits also appear in the ticker, as the desktop's do */
@@ -80,7 +83,41 @@ class LiveViewModel @Inject constructor(
     val collectorOn: StateFlow<Boolean> = prefs.collectorOn.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
     val refreshing = MutableStateFlow(false)
     val desktopHeatmap = MutableStateFlow<List<org.sworrl.beaconfix.data.api.RoutePointDto>>(emptyList())
-    fun loadHeatmap() = viewModelScope.launch { desktopHeatmap.value = live.fetchRouteHeatmap() }
+    val heatmapFixes = MutableStateFlow<List<FixEntity>>(emptyList())
+    val heatmapMode: StateFlow<Int> = prefs.heatmapMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val heatmapOpacity: StateFlow<Float> = prefs.heatmapOpacity.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.55f)
+    val heatmapRadius: StateFlow<Float> = prefs.heatmapRadius.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 16f)
+    val heatmapRangeDays: StateFlow<Int> = prefs.heatmapRangeDays.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 30)
+    val batteryState: StateFlow<org.sworrl.beaconfix.battery.BatteryTelemetryState> = batteryEngine.state
+    val hubStatus: StateFlow<org.sworrl.beaconfix.net.HubStatus> = hubStore.status
+
+    fun setHeatmapMode(m: Int) = viewModelScope.launch { prefs.setHeatmapMode(m) }
+    fun setHeatmapOpacity(v: Float) = viewModelScope.launch { prefs.setHeatmapOpacity(v) }
+    fun setHeatmapRadius(v: Float) = viewModelScope.launch { prefs.setHeatmapRadius(v) }
+    fun setHeatmapRangeDays(d: Int) = viewModelScope.launch {
+        prefs.setHeatmapRangeDays(d)
+        loadHeatmapFixes(d)
+    }
+
+    fun loadHeatmapFixes(days: Int = heatmapRangeDays.value) = viewModelScope.launch(Dispatchers.IO) {
+        heatmapFixes.value = if (days <= 0) {
+            db.fixes().allRouteFixes(50_000)
+        } else {
+            val since = System.currentTimeMillis() - days * 86_400_000L
+            db.fixes().routeFixesSince(since, 25_000)
+        }
+    }
+
+    fun loadHeatmap() = viewModelScope.launch {
+        loadHeatmapFixes(heatmapRangeDays.value)
+        val fromHub = if (hubClient.enrolled()) {
+            runCatching { hubClient.api()?.routeHeatmap(org.sworrl.beaconfix.net.HubClient.AUTH)?.body()?.points.orEmpty() }
+                .getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        desktopHeatmap.value = if (fromHub.isNotEmpty()) fromHub else live.fetchRouteHeatmap()
+    }
     val doomBatteryMode: StateFlow<org.sworrl.beaconfix.data.DoomBatteryMode> = prefs.doomBatteryMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), org.sworrl.beaconfix.data.DoomBatteryMode.DEFAULT)
     fun setDoomBatteryMode(mode: org.sworrl.beaconfix.data.DoomBatteryMode) = viewModelScope.launch { prefs.setDoomBatteryMode(mode) }
 

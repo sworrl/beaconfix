@@ -23,3 +23,5 @@
 -keep class org.bouncycastle.crypto.** { *; }
 # ZXing
 -dontwarn com.google.zxing.**
+# Native Rust JNI bridge
+-keep class org.sworrl.beaconfix.core.BeaconFixNative { *; }

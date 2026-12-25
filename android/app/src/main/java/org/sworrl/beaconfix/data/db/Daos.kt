@@ -80,6 +80,8 @@ interface FixDao {
     suspend fun phoneNear(t: Long, windowMs: Long): FixEntity?
     @Query("SELECT * FROM fixes WHERE source NOT LIKE 'desktop%' AND time > :since ORDER BY time ASC LIMIT :limit") suspend fun phoneFixesSince(since: Long, limit: Int = 200): List<FixEntity>
     @Query("SELECT * FROM fixes WHERE source NOT LIKE 'desktop%' ORDER BY time ASC") suspend fun allPhoneFixes(): List<FixEntity>
+    @Query("SELECT * FROM fixes WHERE time >= :sinceMs ORDER BY time ASC LIMIT :limit") suspend fun routeFixesSince(sinceMs: Long, limit: Int = 25000): List<FixEntity>
+    @Query("SELECT * FROM fixes ORDER BY time ASC LIMIT :limit") suspend fun allRouteFixes(limit: Int = 50000): List<FixEntity>
     /** Collapse desktop fixes pulled more than once (same timestamp) to the first copy; returns the rows removed. */
     @Query(DEDUPE_DESKTOP_FIXES) suspend fun dedupeDesktop(): Int
 }

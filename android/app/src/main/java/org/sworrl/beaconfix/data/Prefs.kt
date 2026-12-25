@@ -68,6 +68,12 @@ class Prefs @Inject constructor(@ApplicationContext private val ctx: Context) {
         val routingGraphhopperKey = stringPreferencesKey("routing_graphhopper_key")
         val routingProvider = stringPreferencesKey("routing_provider")
         val doomBatteryMode = stringPreferencesKey("doom_battery_mode")
+        val doomBgmEnabled = booleanPreferencesKey("doom_bgm_enabled")
+        val doomSfxEnabled = booleanPreferencesKey("doom_sfx_enabled")
+        val heatmapMode = intPreferencesKey("heatmap_mode")
+        val heatmapOpacity = doublePreferencesKey("heatmap_opacity")
+        val heatmapRadius = doublePreferencesKey("heatmap_radius")
+        val heatmapRangeDays = intPreferencesKey("heatmap_range_days")
         val atlasUrl = stringPreferencesKey("atlas_url")
         val atlasKey = stringPreferencesKey("atlas_key")
     }
@@ -188,6 +194,19 @@ class Prefs @Inject constructor(@ApplicationContext private val ctx: Context) {
     /** OG DOOM battery usage profile. */
     val doomBatteryMode: Flow<DoomBatteryMode> = ctx.store.data.map { DoomBatteryMode.fromId(it[K.doomBatteryMode]) }
     suspend fun setDoomBatteryMode(mode: DoomBatteryMode) = ctx.store.edit { it[K.doomBatteryMode] = mode.id }
+    val doomBgmEnabled: Flow<Boolean> = ctx.store.data.map { it[K.doomBgmEnabled] ?: true }
+    suspend fun setDoomBgmEnabled(v: Boolean) = ctx.store.edit { it[K.doomBgmEnabled] = v }
+    val doomSfxEnabled: Flow<Boolean> = ctx.store.data.map { it[K.doomSfxEnabled] ?: true }
+    suspend fun setDoomSfxEnabled(v: Boolean) = ctx.store.edit { it[K.doomSfxEnabled] = v }
+    /** Heatmap settings: 0 = Route Density, 1 = RF/Beacon Density, 2 = ALPR Exposure. */
+    val heatmapMode: Flow<Int> = ctx.store.data.map { (it[K.heatmapMode] ?: 0).coerceIn(0, 2) }
+    suspend fun setHeatmapMode(m: Int) = ctx.store.edit { it[K.heatmapMode] = m.coerceIn(0, 2) }
+    val heatmapOpacity: Flow<Float> = ctx.store.data.map { (it[K.heatmapOpacity] ?: 0.55).toFloat().coerceIn(0.10f, 1.0f) }
+    suspend fun setHeatmapOpacity(v: Float) = ctx.store.edit { it[K.heatmapOpacity] = v.toDouble().coerceIn(0.10, 1.0) }
+    val heatmapRadius: Flow<Float> = ctx.store.data.map { (it[K.heatmapRadius] ?: 16.0).toFloat().coerceIn(6.0f, 36.0f) }
+    suspend fun setHeatmapRadius(v: Float) = ctx.store.edit { it[K.heatmapRadius] = v.toDouble().coerceIn(6.0, 36.0) }
+    val heatmapRangeDays: Flow<Int> = ctx.store.data.map { it[K.heatmapRangeDays] ?: 30 }
+    suspend fun setHeatmapRangeDays(d: Int) = ctx.store.edit { it[K.heatmapRangeDays] = d }
 
     /** Optional self-hosted Atlas local map server URL and X-Atlas-Key (github.com/sworrl/atlas). */
     val atlasUrl: Flow<String> = ctx.store.data.map { it[K.atlasUrl] ?: "" }

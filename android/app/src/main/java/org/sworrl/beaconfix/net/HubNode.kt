@@ -102,7 +102,12 @@ object NodeCapabilities {
  * [JobRunner]; [runner] is where it plugs in.
  */
 @Singleton
-class HubNode @Inject constructor(@ApplicationContext private val ctx: Context, private val hub: HubClient, private val store: HubStore) {
+class HubNode @Inject constructor(
+    @ApplicationContext private val ctx: Context,
+    private val hub: HubClient,
+    private val store: HubStore,
+    private val battery: org.sworrl.beaconfix.battery.BatteryTelemetryEngine,
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val busy = AtomicBoolean(false)
     @Volatile private var lastAt = 0L
@@ -111,7 +116,27 @@ class HubNode @Inject constructor(@ApplicationContext private val ctx: Context, 
     @Volatile var pendingJobs = -1; private set
     var runner: JobRunner = NoJobs
 
-    fun capabilities(): JsonObject = NodeCapabilities.json(NodeCapabilities.probe(ctx), runner)
+    fun capabilities(): JsonObject {
+        val base = NodeCapabilities.json(NodeCapabilities.probe(ctx), runner)
+        val bt = battery.state.value
+        val proto = store.config()?.protocol ?: "bfs4"
+        return buildJsonObject {
+            for ((k, v) in base) {
+                if (k != "battery") put(k, v)
+            }
+            put("protocol", proto)
+            put("doomMode", bt.activeTier.id)
+            putJsonObject("battery") {
+                if (bt.levelPct >= 0) put("pct", bt.levelPct)
+                put("charging", bt.isCharging)
+                put("powerMw", bt.powerMw)
+                put("currentMa", bt.currentNowMa)
+                put("voltageMv", bt.voltageMv)
+                put("tempC", bt.tempC)
+                put("drainPctPerHr", bt.drainPctPerHr)
+            }
+        }
+    }
 
     /** Send a heartbeat now (enrolment, sync); returns whether the hub took it. */
     suspend fun heartbeat(): Boolean {

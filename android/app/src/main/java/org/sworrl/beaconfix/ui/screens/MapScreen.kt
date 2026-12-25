@@ -6,10 +6,21 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Color as AColor
 import android.graphics.drawable.BitmapDrawable
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import org.sworrl.beaconfix.ui.DoomBatteryChip
 import org.sworrl.beaconfix.ui.DoomBatteryDialog
+import org.sworrl.beaconfix.ui.map.HeatmapMode
+import org.sworrl.beaconfix.ui.map.HeatmapOverlay
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -93,6 +104,7 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MapScreen(
+    onOpenDoom: () -> Unit = {},
     live: LiveViewModel = hiltViewModel(),
     anchorsVm: AnchorsViewModel = hiltViewModel(),
     placesVm: MapPlacesViewModel = hiltViewModel(),
@@ -112,11 +124,20 @@ fun MapScreen(
     val liveGuardAlert by inspectVm.liveGuardAlert.collectAsStateWithLifecycle()
     val inspectionSheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val doomBatteryMode by live.doomBatteryMode.collectAsStateWithLifecycle()
+    val batteryState by live.batteryState.collectAsStateWithLifecycle()
     var showDoomBatteryDialog by rememberSaveable { mutableStateOf(false) }
     var anchorsLayer by remember { mutableStateOf(true) }
     var heatmapLayer by remember { mutableStateOf(true) }
-    var heatmapOpacity by rememberSaveable { mutableFloatStateOf(0.35f) }
-    LaunchedEffect(heatmapLayer) { if (heatmapLayer) live.loadHeatmap() }
+    var showHeatmapPanel by rememberSaveable { mutableStateOf(false) }
+    val heatmapModeId by live.heatmapMode.collectAsStateWithLifecycle()
+    val heatmapMode = HeatmapMode.fromId(heatmapModeId)
+    val heatmapOpacity by live.heatmapOpacity.collectAsStateWithLifecycle()
+    val heatmapRadius by live.heatmapRadius.collectAsStateWithLifecycle()
+    val heatmapRangeDays by live.heatmapRangeDays.collectAsStateWithLifecycle()
+    val heatmapFixes by live.heatmapFixes.collectAsStateWithLifecycle()
+    val heatmapOverlay = remember { HeatmapOverlay() }
+    DisposableEffect(heatmapOverlay) { onDispose { heatmapOverlay.release() } }
+    LaunchedEffect(heatmapLayer, heatmapRangeDays) { if (heatmapLayer) live.loadHeatmap() }
     var camerasLayer by remember { mutableStateOf(true) }
     var circlesLayer by rememberSaveable { mutableStateOf(true) }
     var selectedApBssid by remember { mutableStateOf<String?>(null) }
@@ -207,43 +228,16 @@ fun MapScreen(
         if (follow && latest != null) m.controller.animateTo(GeoPoint(latest.lat, latest.lon))
     }
     // Traveled routes: road-snapped vehicular tracks and natural footpaths, then the desktop's recent track
-    LaunchedEffect(map, routeSegments, if (routeSegments.isEmpty()) phone else null, desk, desktopHeatmap, heatmapLayer, heatmapOpacity) {
+    LaunchedEffect(map, routeSegments, if (routeSegments.isEmpty()) phone else null, desk) {
         val m = map ?: return@LaunchedEffect
         val segments = withContext(Dispatchers.Default) {
             if (routeSegments.isNotEmpty()) routeSegments.map { seg -> seg.mode to seg.points.map { GeoPoint(it.lat, it.lon) } }
             else splitIntoSegments(phone).map { org.sworrl.beaconfix.collector.MotionMode.IN_VEHICLE to it }
         }
         val deskSegs = withContext(Dispatchers.Default) { splitIntoSegments(desk) }
-        val deskHeatmapSegs = withContext(Dispatchers.Default) { splitRoutePointsIntoSegments(desktopHeatmap) }
-        
+
         layers.attribution?.routing = routeSegments.any { s -> s.points.any { it.isSnapped } }
         m.refill(layers.tracks) { out ->
-            // Route Heatmap overlay: smooth ambient heat glow & core along travel routes
-            // Opacity is adjustable so satellite/map imagery and building detail remain completely visible
-            if (heatmapLayer) {
-                val glowAlpha = (heatmapOpacity * 0.40f * 255).roundToInt().coerceIn(8, 255)
-                val coreAlpha = (heatmapOpacity * 0.85f * 255).roundToInt().coerceIn(16, 255)
-                val glowCol = AColor.argb(glowAlpha, 255, 145, 0)
-                val coreCol = AColor.argb(coreAlpha, 255, 220, 0)
-
-                val drawHeat = { pts: List<GeoPoint> ->
-                    if (pts.size >= 2) {
-                        out.add(Polyline(m).apply {
-                            setPoints(pts)
-                            outlinePaint.color = glowCol
-                            outlinePaint.strokeWidth = 14f
-                        })
-                        out.add(Polyline(m).apply {
-                            setPoints(pts)
-                            outlinePaint.color = coreCol
-                            outlinePaint.strokeWidth = 3.5f
-                        })
-                    }
-                }
-                segments.forEach { drawHeat(it.second) }
-                deskHeatmapSegs.forEach { drawHeat(it) }
-            }
-
             // Road-snapped vehicular centerlines and pedestrian footpaths
             for ((mode, pts) in segments) {
                 if (pts.size < 2) continue
@@ -263,19 +257,78 @@ fun MapScreen(
                 }
             }
 
-            // Desktop recent track: only drawn when heatmap is disabled, preventing yellow line clutter over buildings
-            if (!heatmapLayer) {
-                for (pts in deskSegs) {
-                    if (pts.size < 2) continue
-                    out.add(Polyline(m).apply {
-                        setPoints(pts)
-                        outlinePaint.color = AColor.parseColor("#FFD166")
-                        outlinePaint.strokeWidth = 3.5f
-                        outlinePaint.pathEffect = android.graphics.DashPathEffect(floatArrayOf(8f, 6f), 0f)
-                    })
+            for (pts in deskSegs) {
+                if (pts.size < 2) continue
+                out.add(Polyline(m).apply {
+                    setPoints(pts)
+                    outlinePaint.color = AColor.parseColor("#FFD166")
+                    outlinePaint.strokeWidth = 2.6f
+                    outlinePaint.pathEffect = android.graphics.DashPathEffect(floatArrayOf(8f, 6f), 0f)
+                })
+            }
+        }
+    }
+    // Native density-accumulation heatmap overlay (Rust JNI rasterizer with Kotlin fallback)
+    LaunchedEffect(map, heatmapLayer, heatmapMode, heatmapOpacity, heatmapRadius, heatmapFixes, desk, desktopHeatmap, aps, flockCameras, cullBox) {
+        val m = map ?: return@LaunchedEffect
+        heatmapOverlay.heatmapEnabled = heatmapLayer
+        heatmapOverlay.opacity = heatmapOpacity
+        heatmapOverlay.radiusPx = heatmapRadius
+        if (!heatmapLayer) {
+            heatmapOverlay.requestRender(m, force = true)
+            return@LaunchedEffect
+        }
+        val (flatPts, weights) = withContext(Dispatchers.Default) {
+            when (heatmapMode) {
+                HeatmapMode.ROUTE_DENSITY -> {
+                    val total = heatmapFixes.size + desk.size + desktopHeatmap.size
+                    val pts = DoubleArray(total * 2)
+                    val wts = FloatArray(total)
+                    var i = 0
+                    for (f in heatmapFixes) {
+                        if (f.lat == 0.0 && f.lon == 0.0) continue
+                        pts[i * 2] = f.lat; pts[i * 2 + 1] = f.lon; wts[i] = 1.0f; i++
+                    }
+                    for (f in desk) {
+                        if (f.lat == 0.0 && f.lon == 0.0) continue
+                        pts[i * 2] = f.lat; pts[i * 2 + 1] = f.lon; wts[i] = 1.0f; i++
+                    }
+                    for (p in desktopHeatmap) {
+                        if (p.lat == 0.0 && p.lon == 0.0) continue
+                        pts[i * 2] = p.lat; pts[i * 2 + 1] = p.lon; wts[i] = 1.2f; i++
+                    }
+                    pts.copyOf(i * 2) to wts.copyOf(i)
+                }
+                HeatmapMode.RF_BEACONS -> {
+                    val valid = aps.filter { it.lat != null && it.lon != null && (it.lat != 0.0 || it.lon != 0.0) }
+                    val pts = DoubleArray(valid.size * 2)
+                    val wts = FloatArray(valid.size)
+                    valid.forEachIndexed { idx, ap ->
+                        pts[idx * 2] = ap.lat!!
+                        pts[idx * 2 + 1] = ap.lon!!
+                        wts[idx] = when (SecurityText.grade(ap.security)) {
+                            "critical" -> 2.4f
+                            "weak" -> 1.6f
+                            else -> 1.0f
+                        }
+                    }
+                    pts to wts
+                }
+                HeatmapMode.ALPR_EXPOSURE -> {
+                    val valid = flockCameras.filter { it.lat != 0.0 || it.lon != 0.0 }
+                    val pts = DoubleArray(valid.size * 2)
+                    val wts = FloatArray(valid.size)
+                    valid.forEachIndexed { idx, cam ->
+                        pts[idx * 2] = cam.lat
+                        pts[idx * 2 + 1] = cam.lon
+                        wts[idx] = (1.5f + cam.passCount.coerceAtMost(10) * 0.45f)
+                    }
+                    pts to wts
                 }
             }
         }
+        heatmapOverlay.setData(flatPts, weights, heatmapMode)
+        heatmapOverlay.requestRender(m, force = true)
     }
     // AP uncertainty circles (transparent fill so roads/basemap stay crystal clear, highlighted on tap); the rings are
     // computed off the main thread once per beacon list, the layer redraws for the list, a tap, labels or the zoom band
@@ -612,10 +665,14 @@ fun MapScreen(
                     override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean = false
                     override fun longPressHelper(p: GeoPoint?): Boolean { if (p == null) return false; anchorsVm.newAt(p.latitude, p.longitude); return true }
                 })
-                // bottom to top: (Satellite's labels, added by TileStyler), taps on the bare map, the layers, the credit line
-                overlays.add(events); overlays.addAll(layers.stack); overlays.add(MapAttribution(ctx).also { it.style = style; layers.attribution = it })
+                // bottom to top: (Satellite's labels, added by TileStyler), taps on the bare map, heatmap, layers, credit line
+                overlays.add(events); overlays.add(heatmapOverlay); overlays.addAll(layers.stack); overlays.add(MapAttribution(ctx).also { it.style = style; layers.attribution = it })
                 // the beacon and place labels change at zoom 11 and 15: only crossing one of those redraws them
-                fun recull() { val bb = boundingBox; val c = cullBox; if (c == null || !(c.contains(bb.latNorth, bb.lonWest) && c.contains(bb.latSouth, bb.lonEast))) cullBox = bb.increaseByScale(2f) }
+                fun recull() {
+                    val bb = boundingBox; val c = cullBox
+                    if (c == null || !(c.contains(bb.latNorth, bb.lonWest) && c.contains(bb.latSouth, bb.lonEast))) cullBox = bb.increaseByScale(2f)
+                    heatmapOverlay.requestRender(this)
+                }
                 addOnFirstLayoutListener { _, _, _, _, _ -> recull() }
                 addMapListener(object : org.osmdroid.events.MapListener {
                     override fun onScroll(e: org.osmdroid.events.ScrollEvent?): Boolean { recull(); return false }
@@ -630,40 +687,100 @@ fun MapScreen(
             } },
         )
         Column(Modifier.align(Alignment.TopStart).padding(8.dp)) {
-            Surface(tonalElevation = 3.dp, shape = MaterialTheme.shapes.small) {
-                Column {
-                    Text("  ${aps.size} beacons placed · ${pois.size} places · gold = mapped · cyan = fitted here · red = insecure · magenta = home  ", style = MaterialTheme.typography.labelSmall)
-                    if (aps.any { FixGrade.graded(it) }) Text("  " + stringResource(R.string.fit_map_legend) + "  ", style = MaterialTheme.typography.labelSmall)
+            Surface(
+                color = Color(0xDD0B1220),
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, Color(0xFF223047)),
+            ) {
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                    Text(
+                        "${aps.size} beacons | ${pois.size} places | gold mapped | cyan fitted | red insecure | magenta home",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFD6E0EE),
+                    )
+                    if (aps.any { FixGrade.graded(it) }) {
+                        Text(stringResource(R.string.fit_map_legend), style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB0C8))
+                    }
                 }
             }
-            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 DoomBatteryChip(
                     mode = doomBatteryMode,
+                    powerMw = batteryState.powerMw,
                     onClick = { showDoomBatteryDialog = true },
                     modifier = Modifier.padding(end = 6.dp)
                 )
-                FilterChip(selected = labels, onClick = { labels = !labels }, label = { Text("Aa") })
+                FilterChip(selected = labels, onClick = { labels = !labels }, label = { Text("Labels") })
                 FilterChip(selected = devicesLayer, onClick = { devicesLayer = !devicesLayer }, label = { Text("Devices") }, modifier = Modifier.padding(start = 6.dp))
                 MapStyleChip(style, { placesVm.setStyle(it) }, Modifier.padding(start = 6.dp))
-                FilterChip(selected = anchorsLayer, onClick = { anchorsLayer = !anchorsLayer }, label = { Text("⌖") }, modifier = Modifier.padding(start = 6.dp))
-                FilterChip(selected = heatmapLayer, onClick = { heatmapLayer = !heatmapLayer }, label = { Text("Heatmap" + if (heatmapLayer) " ${(heatmapOpacity * 100).toInt()}%" else "") }, modifier = Modifier.padding(start = 6.dp))
-                if (heatmapLayer) {
-                    FilterChip(
-                        selected = false,
-                        onClick = {
-                            heatmapOpacity = when {
-                                heatmapOpacity < 0.30f -> 0.40f
-                                heatmapOpacity < 0.55f -> 0.70f
-                                heatmapOpacity < 0.85f -> 1.0f
-                                else -> 0.20f
-                            }
-                        },
-                        label = { Text("Opacity: ${(heatmapOpacity * 100).toInt()}%") },
-                        modifier = Modifier.padding(start = 4.dp)
-                    )
-                }
+                FilterChip(selected = anchorsLayer, onClick = { anchorsLayer = !anchorsLayer }, label = { Text("Anchors") }, modifier = Modifier.padding(start = 6.dp))
+                FilterChip(
+                    selected = heatmapLayer,
+                    onClick = {
+                        if (!heatmapLayer) {
+                            heatmapLayer = true
+                            showHeatmapPanel = true
+                        } else {
+                            showHeatmapPanel = !showHeatmapPanel
+                        }
+                    },
+                    label = { Text(if (heatmapLayer) "Heat: ${heatmapMode.label}" else "Heatmap") },
+                    modifier = Modifier.padding(start = 6.dp)
+                )
                 FilterChip(selected = camerasLayer, onClick = { camerasLayer = !camerasLayer }, label = { Text("Cameras") }, modifier = Modifier.padding(start = 6.dp))
                 FilterChip(selected = circlesLayer, onClick = { circlesLayer = !circlesLayer }, label = { Text("Circles") }, modifier = Modifier.padding(start = 6.dp))
+            }
+            if (showHeatmapPanel && heatmapLayer) {
+                Surface(
+                    modifier = Modifier.padding(top = 4.dp).width(308.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xEE0D1524),
+                    border = BorderStroke(1.dp, Color(0xFF283A55)),
+                ) {
+                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("HEATMAP CONTROLS", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = Color(0xFF35D6FF))
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterChip(selected = false, onClick = { heatmapLayer = false; showHeatmapPanel = false }, label = { Text("Off", fontSize = 10.sp) })
+                                FilterChip(selected = false, onClick = { showHeatmapPanel = false }, label = { Text("Hide", fontSize = 10.sp) })
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (m in HeatmapMode.entries) {
+                                FilterChip(
+                                    selected = heatmapMode == m,
+                                    onClick = { live.setHeatmapMode(m.id) },
+                                    label = { Text(m.label, fontSize = 10.sp) },
+                                )
+                            }
+                        }
+                        if (heatmapMode == HeatmapMode.ROUTE_DENSITY) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                for ((days, lbl) in listOf(1 to "24h", 7 to "7d", 30 to "30d", 0 to "All")) {
+                                    FilterChip(
+                                        selected = heatmapRangeDays == days,
+                                        onClick = { live.setHeatmapRangeDays(days) },
+                                        label = { Text(lbl, fontSize = 10.sp) },
+                                    )
+                                }
+                            }
+                        }
+                        Text("Opacity ${(heatmapOpacity * 100).roundToInt()}%", fontSize = 10.sp, color = Color(0xFF9FB0C8), fontFamily = FontFamily.Monospace)
+                        Slider(
+                            value = heatmapOpacity,
+                            onValueChange = { live.setHeatmapOpacity(it) },
+                            valueRange = 0.10f..1.0f,
+                            colors = SliderDefaults.colors(thumbColor = Color(0xFF35D6FF), activeTrackColor = Color(0xFF35D6FF)),
+                        )
+                        Text("Radius ${heatmapRadius.roundToInt()} px", fontSize = 10.sp, color = Color(0xFF9FB0C8), fontFamily = FontFamily.Monospace)
+                        Slider(
+                            value = heatmapRadius,
+                            onValueChange = { live.setHeatmapRadius(it) },
+                            valueRange = 6f..36f,
+                            colors = SliderDefaults.colors(thumbColor = Color(0xFFFFD166), activeTrackColor = Color(0xFFFFD166)),
+                        )
+                    }
+                }
             }
             MapFilterRow(filter, { placesVm.setFilter(it) })
             if (unsetNodes.isNotEmpty()) {
@@ -763,7 +880,8 @@ fun MapScreen(
                     live.setDoomBatteryMode(mode)
                     showDoomBatteryDialog = false
                 },
-                onDismiss = { showDoomBatteryDialog = false }
+                onDismiss = { showDoomBatteryDialog = false },
+                onOpenFullHud = onOpenDoom,
             )
         }
     }

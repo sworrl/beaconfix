@@ -137,7 +137,7 @@ fun BeaconFixRoot(launch: LaunchArgs = LaunchArgs()) {
             "help" -> nav.navigate("help?focus="); "help_peds" -> nav.navigate("help?focus=peds"); "find_rv" -> nav.navigate("home") { popUpTo("home"); launchSingleTop = true }
             "share_location" -> shareVm.shareLocation(ctx)
             "sighting" -> launch.sightingUid?.let { nav.navigate("sighting/" + android.net.Uri.encode(it)) } ?: nav.navigate("sightings")
-            "identity", "widgets", "import", "map", "weather", "beacons", "survey", "settings", "trip", "events", "nearby", "more", "sync_tab", "anchors", "detector", "hub", "alpr", "link", "sightings", "licenses", "esp_nodes" -> nav.navigate(if (launch.action == "sync_tab") "sync" else launch.action)
+            "identity", "widgets", "import", "map", "weather", "beacons", "survey", "settings", "trip", "events", "nearby", "more", "sync_tab", "anchors", "detector", "hub", "alpr", "link", "sightings", "licenses", "esp_nodes", "doom_power" -> nav.navigate(if (launch.action == "sync_tab") "sync" else launch.action)
         }
     }
     val wide = currentWindowAdaptiveInfo().windowSizeClass.windowWidthSizeClass != WindowWidthSizeClass.COMPACT
@@ -160,8 +160,9 @@ fun BeaconFixRoot(launch: LaunchArgs = LaunchArgs()) {
 @Composable
 private fun Graph(nav: NavHostController, idVm: IdentityViewModel, modifier: Modifier, incomingFile: android.net.Uri? = null) {
     NavHost(nav, startDestination = "home", modifier = modifier) {
-        composable("home") { HomeScreen(onPair = { nav.navigate("link") }, onIdentity = { nav.navigate("identity") }, onHelp = { nav.navigate("help?focus=") }, onMap = { nav.navigate("map") }, onWeather = { nav.navigate("weather") }) }
-        composable("map") { MapScreen() }
+        composable("home") { HomeScreen(onPair = { nav.navigate("link") }, onIdentity = { nav.navigate("identity") }, onHelp = { nav.navigate("help?focus=") }, onMap = { nav.navigate("map") }, onWeather = { nav.navigate("weather") }, onDoom = { nav.navigate("doom_power") }, onHub = { nav.navigate("hub") }) }
+        composable("map") { MapScreen(onOpenDoom = { nav.navigate("doom_power") }) }
+        composable("doom_power") { org.sworrl.beaconfix.ui.doom.DoomPowerScreen(onBack = { nav.popBackStack() }) }
         composable("weather") { WeatherScreen() }
         composable("beacons") { BeaconsScreen() }
         composable("nearby") { NearbyScreen(onHelp = { nav.navigate("help?focus=") }, onMap = { nav.navigate("map") }) }
@@ -175,7 +176,7 @@ private fun Graph(nav: NavHostController, idVm: IdentityViewModel, modifier: Mod
         composable("link") { LinkScreen(onBack = { nav.popBackStack() }) }
         composable("alpr") { org.sworrl.beaconfix.alpr.ui.AlprScreen(onBack = { nav.popBackStack() }) }
         composable("detector") { org.sworrl.beaconfix.ui.screens.DetectorScreen(onAlpr = { nav.navigate("alpr") }) }
-        composable("settings") { SettingsScreen(onPair = { nav.navigate("link") }, onIdentity = { nav.navigate("identity") }, onWidgets = { nav.navigate("widgets") }, onImport = { nav.navigate("import") }, onLicenses = { nav.navigate("licenses") }, onAlpr = { nav.navigate("alpr") }, onTrip = { nav.navigate("trip") }, onMap = { nav.navigate("map") }) }
+        composable("settings") { SettingsScreen(onPair = { nav.navigate("link") }, onIdentity = { nav.navigate("identity") }, onWidgets = { nav.navigate("widgets") }, onImport = { nav.navigate("import") }, onLicenses = { nav.navigate("licenses") }, onAlpr = { nav.navigate("alpr") }, onTrip = { nav.navigate("trip") }, onMap = { nav.navigate("map") }, onDoom = { nav.navigate("doom_power") }) }
         composable("licenses") { org.sworrl.beaconfix.ui.screens.LicensesScreen(onBack = { nav.popBackStack() }) }
         composable("sightings") { org.sworrl.beaconfix.sightings.ui.SightingsScreen(onOpen = { nav.navigate("sighting/" + android.net.Uri.encode(it)) }, onBack = { nav.popBackStack() }) }
         composable("sighting/{uid}") { e ->

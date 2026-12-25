@@ -1,0 +1,21 @@
+[Unit]
+Description=BeaconFix Hub (Rust PQ BFS4 + BFS3 compat)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=beaconfix
+Group=beaconfix
+EnvironmentFile=/etc/beaconfix/beaconfix-hub-rs.env
+ExecStart=/usr/local/bin/beaconfix-hub serve --bind ${BF_HUB_BIND} --admin-bind ${BF_HUB_ADMIN_BIND} --db ${BF_HUB_DB} --public-url ${BF_HUB_PUBLIC_URL}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/beaconfix
+
+[Install]
+WantedBy=multi-user.target

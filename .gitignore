@@ -38,4 +38,5 @@ android/keystore.properties
 docs/integrations/
 tools/beaconfix-net-tester.py
 *.user
+rust/target/
 

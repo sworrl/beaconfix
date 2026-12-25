@@ -69,13 +69,15 @@ interface HubApi {
 
 /** What a failure means for the user, in one line. */
 object HubErrors {
-    const val UNREACHABLE = "hub unreachable — is WireGuard on?"
+    const val UNREACHABLE = "hub unreachable over direct HTTPS"
+    const val UNREACHABLE_VPN = "hub unreachable — is WireGuard on?"
+    fun unreachableFor(protocol: String?): String = if (protocol == "bfs4") UNREACHABLE else UNREACHABLE_VPN
     fun isUnreachable(e: Throwable): Boolean = e is UnknownHostException || e is ConnectException || e is NoRouteToHostException || e is SocketTimeoutException ||
         (e is IOException && e !is SSLException && e !is HubSecurityException && (e.message ?: "").let { it.contains("unreachable", true) || it.contains("timeout", true) || it.contains("Failed to connect", true) })
-    fun describe(e: Throwable): String = when {
+    fun describe(e: Throwable, protocol: String? = "bfs4"): String = when {
         e is HubSecurityException -> "hub answer rejected: ${e.message}"
         e is SSLException -> "TLS to the hub failed (${e.message?.take(80)}) — check the address and the certificate"
-        isUnreachable(e) -> UNREACHABLE
+        isUnreachable(e) -> unreachableFor(protocol)
         else -> (e.message ?: e.toString()).take(160)
     }
     fun ofStatus(code: Int, skewS: Long): String = when (code) {
@@ -107,11 +109,15 @@ class HubClient @Inject constructor(private val store: HubStore) {
 
     @Synchronized fun session(): Bfs3Session? {
         val cfg = store.config() ?: run { session = null; return null }
-        session?.let { if (it.cfg.deviceId == cfg.deviceId) { if (it.cfg != cfg) session = Bfs3Session(cfg, it.rk, it.counters); return session } }
+        session?.let { if (it.cfg.deviceId == cfg.deviceId && it.cfg.protocol == cfg.protocol) { if (it.cfg != cfg) session = Bfs3Session(cfg, it.rk, it.counters, it.pqRootKeyB64); return session } }
+        if (cfg.protocol == "bfs4") {
+            val pqRk = store.pqRootKeyB64() ?: return null
+            return Bfs3Session(cfg, ByteArray(0), CounterAllocator(store), pqRk).also { session = it }
+        }
         val sk = store.deviceKey() ?: return null
         val rk = Bfs3.rootKeyOf(sk, cfg.serverPub)
         sk.fill(0)
-        return Bfs3Session(cfg, rk, CounterAllocator(store)).also { session = it }
+        return Bfs3Session(cfg, rk, CounterAllocator(store), null).also { session = it }
     }
     /** Drop the in-memory session (after forgetting or re-enrolling). */
     @Synchronized fun reset() { session?.rk?.fill(0); session = null; apis = null }
@@ -184,42 +190,66 @@ class HubClient @Inject constructor(private val store: HubStore) {
         cfg
     }
 
-    // ── event stream (GET /api/v3/stream) ───────────────────────────────────
     /**
-     * Open the hub's sealed event stream. Each `data:` line is one event sealed under this request's counter and its
-     * sequence number (1, 2, …); [onEvent] gets the decoded JSON. A line that does not open closes the stream (a
-     * dropped or forged event would desynchronise the sequence) — the caller reopens with a new counter.
+     * Enrol with a post-quantum VPN-less BFS4 invite (`bfs4:`) at [url] under [name]:
+     * ML-KEM-1024 + X25519 key encapsulation, ML-DSA-87 + Ed25519 mutual signatures,
+     * and XChaCha20-Poly1305 + AES-256-GCM cascade AEAD for all traffic over direct HTTPS.
      */
+    suspend fun enrollBfs4(invite: Bfs4.Invite, url: String, name: String): HubConfig = withContext(Dispatchers.IO) {
+        val base = HubUrls.normalise(url)
+        val nm = name.trim().take(64).ifEmpty { "Android phone" }
+        val init = Bfs4.enrollInit(invite, nm, KIND, nowS())
+        val req = Request.Builder().url(base.toHttpUrl().resolve("api/v4/enroll")!!)
+            .post(init.requestJson.toRequestBody("application/json".toMediaType())).build()
+        val (code, text) = try {
+            plain.newCall(req).execute().use { r -> wire.learnClock(r); r.code to (r.body?.string() ?: "") }
+        } catch (e: IOException) {
+            throw IOException(HubErrors.describe(e, "bfs4"), e)
+        }
+        if (code == 403) throw IOException("enrolment refused — the invite was already used or expired, or this phone's clock is off")
+        if (code !in 200..299) throw IOException("PQ enrolment failed: HTTP $code")
+        if (!Bfs4.enrollVerify(init, text)) throw HubSecurityException("hub failed ML-DSA-87 + Ed25519 proof verification — not enrolled")
+        val cfg = HubConfig(base, nm, init.deviceId, ByteArray(0), init.fingerprint, System.currentTimeMillis(), protocol = "bfs4")
+        reset()
+        store.saveBfs4(cfg, init.rootKeyB64, init.deviceSigSkJson)
+        cfg
+    }
+
+    // ── event stream (GET /api/v4/stream or /api/v3/stream) ─────────────────
     fun openStream(onEvent: (JsonObject) -> Unit, onOpen: () -> Unit, onClosed: (String?) -> Unit): EventSource? {
         val emit = onEvent; val opened = onOpen; val closed = onClosed
         val s = session() ?: return null
-        val url = HubUrls.v3(s.cfg.url.toHttpUrl().resolve("api/v1/stream")!!)
+        val isV4 = s.isBfs4
+        val url = if (isV4) HubUrls.v4(s.cfg.url.toHttpUrl().resolve("api/v1/stream")!!) else HubUrls.v3(s.cfg.url.toHttpUrl().resolve("api/v1/stream")!!)
         val sealed = wire.seal(s, "GET", url, ByteArray(0))
-        val req = wire.headers(Request.Builder().url(url), s, sealed).header(Bfs3.H_SEALED, Bfs3.b64u(sealed.bytes)).header("Accept", "text/event-stream").get().build()
+        val sealHdr = if (isV4) Bfs4.H_SEALED else Bfs3.H_SEALED
+        val ctrHdr = if (isV4) Bfs4.H_COUNTER else Bfs3.H_COUNTER
+        val req = wire.headers(Request.Builder().url(url), s, sealed).header(sealHdr, Bfs3.b64u(sealed.bytes)).header("Accept", "text/event-stream").get().build()
         val client = plain.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
         var seq = 0L
         return EventSources.createFactory(client).newEventSource(req, object : EventSourceListener() {
             override fun onOpen(eventSource: EventSource, response: Response) {
                 wire.learnClock(response)
-                // the hub names the counter its events are sealed under: it must be this request's
-                if (response.header(Bfs3.H_COUNTER)?.trim()?.toLongOrNull()?.let { it != sealed.counter } == true) { eventSource.cancel(); closed("stream for another request"); return }
+                if (response.header(ctrHdr)?.trim()?.toLongOrNull()?.let { it != sealed.counter } == true) { eventSource.cancel(); closed("stream for another request"); return }
                 opened()
             }
             override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                val pt = try { Bfs3.openEvent(s.rk, s.cfg.deviceId, sealed.counter, seq + 1, data) } catch (e: Bfs3Exception) {
-                    if (type == "ping") return                     // an unsealed keep-alive carries nothing
+                val pt = try {
+                    if (isV4) Bfs4.openEvent(s.pqRootKeyB64!!, s.cfg.deviceId, sealed.counter, seq + 1, data)
+                    else Bfs3.openEvent(s.rk, s.cfg.deviceId, sealed.counter, seq + 1, data)
+                } catch (e: Bfs3Exception) {
+                    if (type == "ping") return
                     eventSource.cancel(); closed("stream event failed authentication"); return
                 }
                 seq++
                 val o = runCatching { ApiFactory.json.parseToJsonElement(String(pt, Charsets.UTF_8)).jsonObject }.getOrNull() ?: return
-                // the hub repeats the sequence number inside: {"type", "seq", "data"}
                 if (o["seq"]?.let { runCatching { it.jsonPrimitive.content.toDouble().toLong() }.getOrNull() }?.let { it != seq } == true) { eventSource.cancel(); closed("stream out of sequence"); return }
                 emit(o)
             }
             override fun onClosed(eventSource: EventSource) = closed(null)
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 response?.let { wire.learnClock(it) }
-                closed(t?.let { HubErrors.describe(it) } ?: response?.let { HubErrors.ofStatus(it.code, clockSkewS) })
+                closed(t?.let { HubErrors.describe(it, s.cfg.protocol) } ?: response?.let { HubErrors.ofStatus(it.code, clockSkewS) })
             }
         })
     }
@@ -234,9 +264,11 @@ class HubClient @Inject constructor(private val store: HubStore) {
 }
 
 /** One enrolment's live state: the root key (derived once, in memory only) and the counter allocator. */
-class Bfs3Session(val cfg: HubConfig, internal val rk: ByteArray, val counters: CounterAllocator)
+class Bfs3Session(val cfg: HubConfig, internal val rk: ByteArray, val counters: CounterAllocator, internal val pqRootKeyB64: String? = null) {
+    val isBfs4: Boolean get() = cfg.protocol == "bfs4" && !pqRootKeyB64.isNullOrBlank()
+}
 
-/** The request/response half of BFS3 on OkHttp objects, plus the clock the requests are stamped with. */
+/** The request/response half of BFS4/BFS3 on OkHttp objects, plus the clock the requests are stamped with. */
 class Bfs3Wire(private val clock: () -> Long = System::currentTimeMillis) {
     /** Learned from the hub's `X-BF-Time` (else `Date`) header when this phone's clock is off by more than 30 s (requests then carry hub time). */
     @Volatile var clockSkewS = 0L; private set
@@ -245,14 +277,28 @@ class Bfs3Wire(private val clock: () -> Long = System::currentTimeMillis) {
     class Sealed(val counter: Long, val ts: Long, val nonce: ByteArray, val bytes: ByteArray)
     companion object { const val UNAUTH_SKIP = 256L }
     fun seal(s: Bfs3Session, method: String, url: HttpUrl, plaintext: ByteArray): Sealed {
-        val c = s.counters.next()            // reserved on disk before it is used
-        val ts = nowS(); val nonce = Bfs3.random(12)
+        val c = s.counters.next()
+        val ts = nowS()
+        if (s.isBfs4) {
+            val bytes = Bfs4.sealRequest(s.pqRootKeyB64!!, s.cfg.deviceId, method, HubUrls.target(url), c, ts, plaintext)
+            return Sealed(c, ts, ByteArray(0), bytes)
+        }
+        val nonce = Bfs3.random(12)
         return Sealed(c, ts, nonce, Bfs3.sealRequest(s.rk, s.cfg.deviceId, method, HubUrls.target(url), c, ts, nonce, plaintext))
     }
-    fun headers(b: Request.Builder, s: Bfs3Session, sealed: Sealed): Request.Builder = b
-        .removeHeader("Authorization")
-        .header(Bfs3.H_DEVICE, s.cfg.deviceId).header(Bfs3.H_COUNTER, sealed.counter.toString()).header(Bfs3.H_TIME, sealed.ts.toString())
-        .header(Bfs3.H_NONCE, Bfs3.b64u(sealed.nonce))
+    fun headers(b: Request.Builder, s: Bfs3Session, sealed: Sealed): Request.Builder {
+        val base = b.removeHeader("Authorization")
+        return if (s.isBfs4) {
+            base.header(Bfs4.H_DEVICE, s.cfg.deviceId)
+                .header(Bfs4.H_COUNTER, sealed.counter.toString())
+                .header(Bfs4.H_TIME, sealed.ts.toString())
+        } else {
+            base.header(Bfs3.H_DEVICE, s.cfg.deviceId)
+                .header(Bfs3.H_COUNTER, sealed.counter.toString())
+                .header(Bfs3.H_TIME, sealed.ts.toString())
+                .header(Bfs3.H_NONCE, Bfs3.b64u(sealed.nonce))
+        }
+    }
 
     fun learnClock(r: Response) {
         val date = r.header(Bfs3.H_SERVER_TIME)?.trim()?.toLongOrNull()?.let { it * 1000 } ?: r.headers.getDate("Date")?.time ?: return
@@ -263,10 +309,23 @@ class Bfs3Wire(private val clock: () -> Long = System::currentTimeMillis) {
     /** Open the hub's answer to request [c]: sealed → plaintext JSON; unsealed → only an error passes (marked, untrusted). */
     fun open(s: Bfs3Session, c: Long, r: Response): Response {
         val raw = r.body?.use { it.bytes() } ?: ByteArray(0)
+        if (s.isBfs4) {
+            if (r.header(Bfs4.H_COUNTER) == null) {
+                if (r.isSuccessful) throw HubSecurityException("an unsealed ${r.code} BFS4 answer")
+                if (r.code == 401) runCatching { s.counters.skip(UNAUTH_SKIP) }
+                return r.newBuilder().header(HubClient.UNSEALED, "1").body(raw.toResponseBody("application/json".toMediaType())).build()
+            }
+            val respCtr = r.header(Bfs4.H_COUNTER)?.trim()?.toLongOrNull()
+            if (respCtr != c) throw HubSecurityException("BFS4 response counter mismatch")
+            val pt = try { Bfs4.openResponse(s.pqRootKeyB64!!, s.cfg.deviceId, c, r.code, raw) }
+                     catch (e: Bfs3Exception) { throw HubSecurityException(e.message ?: "BFS4 auth failed", e) }
+            return r.newBuilder().removeHeader("Content-Length").removeHeader("Content-Type").header("Content-Type", "application/json")
+                .body(pt.toResponseBody("application/json".toMediaType())).build()
+        }
         val nonce = r.header(Bfs3.H_NONCE)
-        if (nonce == null && r.header(Bfs3.H_COUNTER) == null) {      // unauthenticated (docs/SECURE-API.md): trust only the status
+        if (nonce == null && r.header(Bfs3.H_COUNTER) == null) {
             if (r.isSuccessful) throw HubSecurityException("an unsealed ${r.code} answer")
-            if (r.code == 401) runCatching { s.counters.skip(UNAUTH_SKIP) }   // in case the hub saw counters we lost track of
+            if (r.code == 401) runCatching { s.counters.skip(UNAUTH_SKIP) }
             return r.newBuilder().header(HubClient.UNSEALED, "1").body(raw.toResponseBody("application/json".toMediaType())).build()
         }
         val pt = try { Bfs3.openResponseFor(s.rk, s.cfg.deviceId, c, r.code, r.header(Bfs3.H_COUNTER), nonce, raw) }
@@ -277,24 +336,23 @@ class Bfs3Wire(private val clock: () -> Long = System::currentTimeMillis) {
 }
 
 /**
- * Seals every request to the hub and opens every answer. An application interceptor: it runs once per call, never
- * per retry, so a counter is never sent twice. A request with an empty plaintext (GET, DELETE, a bodiless POST) sends
- * no body; its sealed bytes (the tag) go in [Bfs3.H_SEALED].
+ * Seals every request to the hub (BFS4 PQ cascade when enrolled with `bfs4:`, or BFS3 compat) and opens every answer.
  */
 class Bfs3Interceptor(private val session: () -> Bfs3Session?, private val wire: Bfs3Wire) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val req = chain.request()
         if (!req.isHttps) throw HubSecurityException("the hub is only reached over https")
         val s = session() ?: throw IOException("not enrolled with a hub")
-        val url = HubUrls.v3(req.url)
+        val url = if (s.isBfs4) HubUrls.v4(req.url) else HubUrls.v3(req.url)
+        val sealedType = if (s.isBfs4) Bfs4.SEALED_TYPE else Bfs3.SEALED_TYPE
+        val sealHdr = if (s.isBfs4) Bfs4.H_SEALED else Bfs3.H_SEALED
         val plaintext = req.body?.let { b -> Buffer().also { b.writeTo(it) }.readByteArray() } ?: ByteArray(0)
         val sealed = wire.seal(s, req.method, url, plaintext)
         val b = wire.headers(req.newBuilder().url(url), s, sealed)
         when {
-            plaintext.isNotEmpty() -> b.method(req.method, sealed.bytes.toRequestBody(Bfs3.SEALED_TYPE.toMediaType()))
-            // an empty plaintext sends no body: the sealed bytes (the tag) go in X-BF-Seal (spec rev. 2)
-            req.method == "GET" || req.method == "HEAD" || req.method == "DELETE" -> b.method(req.method, null).header(Bfs3.H_SEALED, Bfs3.b64u(sealed.bytes))
-            else -> b.method(req.method, ByteArray(0).toRequestBody(null)).header(Bfs3.H_SEALED, Bfs3.b64u(sealed.bytes))   // POST/PUT need a (zero-length) body
+            plaintext.isNotEmpty() -> b.method(req.method, sealed.bytes.toRequestBody(sealedType.toMediaType()))
+            req.method == "GET" || req.method == "HEAD" || req.method == "DELETE" -> b.method(req.method, null).header(sealHdr, Bfs3.b64u(sealed.bytes))
+            else -> b.method(req.method, ByteArray(0).toRequestBody(null)).header(sealHdr, Bfs3.b64u(sealed.bytes))
         }
         val r = chain.proceed(b.build())
         wire.learnClock(r)

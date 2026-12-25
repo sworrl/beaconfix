@@ -1,0 +1,14 @@
+[package]
+name = "beaconfix-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BeaconFix Raspberry Pi GNSS witness agent in Rust with Sokal autocorrelation uncertainty math."
+
+[[bin]]
+name = "beaconfix-agent"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tokio.workspace = true

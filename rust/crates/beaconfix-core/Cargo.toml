@@ -1,0 +1,24 @@
+[package]
+name = "beaconfix-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BeaconFix core data models, pure-Rust heatmap rasterizer, SQLite master store, and Hub orchestration engine."
+
+[features]
+default = ["sqlite"]
+sqlite = ["dep:rusqlite", "dep:tokio"]
+
+[dependencies]
+base64.workspace = true
+beaconfix-crypto = { path = "../beaconfix-crypto" }
+chrono.workspace = true
+hex.workspace = true
+rand.workspace = true
+rusqlite = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+uuid.workspace = true

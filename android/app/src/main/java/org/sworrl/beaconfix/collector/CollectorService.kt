@@ -91,6 +91,8 @@ class CollectorService : LifecycleService() {
     @Inject lateinit var hubPresence: org.sworrl.beaconfix.net.HubPresence
     @Inject lateinit var espNodeManager: org.sworrl.beaconfix.node.EspNodeManager
     @Inject lateinit var db: org.sworrl.beaconfix.data.db.AppDatabase
+    @Inject lateinit var battery: org.sworrl.beaconfix.battery.BatteryTelemetryEngine
+    private var wakeAcquiredAtMs = 0L
     private var loop: Job? = null
     private var locationJob: Job? = null
     private var motionStatusJob: Job? = null
@@ -107,9 +109,18 @@ class CollectorService : LifecycleService() {
                 .distinctUntilChanged()
                 .collect { (mode, on) ->
                     if (mode.holdWakeLock && on) {
-                        if (collectorWake?.isHeld == false) collectorWake?.acquire()
+                        if (collectorWake?.isHeld == false) {
+                            collectorWake?.acquire()
+                            wakeAcquiredAtMs = System.currentTimeMillis()
+                        }
                     } else {
-                        if (collectorWake?.isHeld == true) collectorWake?.release()
+                        if (collectorWake?.isHeld == true) {
+                            collectorWake?.release()
+                            if (wakeAcquiredAtMs > 0L) {
+                                battery.recordWakeLockMs(System.currentTimeMillis() - wakeAcquiredAtMs)
+                                wakeAcquiredAtMs = 0L
+                            }
+                        }
                     }
                 }
         }
@@ -158,6 +169,7 @@ class CollectorService : LifecycleService() {
                         (if (still) location.updates(60_000L, 10f, com.google.android.gms.location.Priority.PRIORITY_PASSIVE)
                          else location.updates(intervalMs = doomMode.gpsIntervalMs, minDistanceM = doomMode.gpsMinDistanceM)).collect { loc ->
                             motion.onLocationUpdate(loc)
+                            battery.recordGpsFix(highPower = !still)
                             hubPresence.offer(loc.latitude, loc.longitude, loc.accuracy.toDouble(), loc.time, "gps", if (loc.hasSpeed()) loc.speed else null)
                             livePasses.onLocation(loc)      // docs/SIGHTINGS.md §2: phone-live camera passes
 
@@ -214,15 +226,15 @@ class CollectorService : LifecycleService() {
             val interval = if (survey) {
                 if (scanner.throttlingOn()) 30_000L else 4_000L
             } else {
-                when (doomMode) {
-                    DoomBatteryMode.IM_TOO_YOUNG_TO_DIE -> if (motionStatus.mode == MotionMode.STATIONARY) doomMode.wifiStationaryIntervalMs else doomMode.wifiMovingIntervalMs
-                    DoomBatteryMode.HEY_NOT_TOO_ROUGH -> if (motionStatus.mode == MotionMode.STATIONARY) doomMode.wifiStationaryIntervalMs else doomMode.wifiMovingIntervalMs
-                    DoomBatteryMode.HURT_ME_PLENTY -> motionStatus.suggestedIntervalMs
-                    DoomBatteryMode.ULTRA_VIOLENCE -> if (motionStatus.mode == MotionMode.STATIONARY) doomMode.wifiStationaryIntervalMs else doomMode.wifiMovingIntervalMs
-                    DoomBatteryMode.NIGHTMARE -> if (scanner.throttlingOn()) 10_000L else doomMode.wifiMovingIntervalMs
+                val moving = motionStatus.mode != MotionMode.STATIONARY
+                if (doomMode == DoomBatteryMode.NIGHTMARE) {
+                    if (scanner.throttlingOn()) 10_000L else doomMode.wifiMovingIntervalMs
+                } else {
+                    if (moving) doomMode.wifiMovingIntervalMs else doomMode.wifiStationaryIntervalMs
                 }
             }
             try {
+                battery.recordWifiScan()
                 recorder.scanAndRecord(fresh = true)
             } catch (e: Exception) {
                 status.update { it.copy(error = e.message ?: e.toString()) }

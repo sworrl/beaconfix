@@ -51,6 +51,7 @@ class HubSync @Inject constructor(
     private val repo: dagger.Lazy<SyncRepository>,
     private val node: org.sworrl.beaconfix.net.HubNode,
     private val plates: PlateEventRepository,
+    private val batteryTelemetry: org.sworrl.beaconfix.battery.BatteryTelemetryEngine,
 ) {
     fun enrolled() = hub.enrolled()
 
@@ -151,7 +152,18 @@ class HubSync @Inject constructor(
     /** `POST db/sync` → (200 | 413, the answer). Anything else is a refusal. */
     private suspend fun post(api: HubApi, body: HubSyncBody): Pair<Int, JsonObject?> {
         val r = api.sync(body)
-        if (r.isSuccessful) { store.noteContact(); return 200 to r.body() }
+        if (r.isSuccessful) {
+            store.noteContact()
+            val estBytes = (
+                body.observations.size * 180L +
+                    body.fixes.size * 120L +
+                    (body.anchors?.size ?: 0) * 260L +
+                    (body.plateEvents?.size ?: 0) * 320L +
+                    (body.nodeDetections?.size ?: 0) * 180L
+                ).coerceAtLeast(256L)
+            batteryTelemetry.recordHubSyncBytes(estBytes)
+            return 200 to r.body()
+        }
         if (r.code() == 413) return 413 to null
         throw Refused(HubErrors.ofStatus(r.code(), hub.clockSkewS))
     }

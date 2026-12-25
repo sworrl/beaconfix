@@ -18,10 +18,11 @@ import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** The hub this phone is enrolled with: where it is, who we are to it, and the server key pinned at enrolment. */
-data class HubConfig(val url: String, val name: String, val deviceId: String, val serverPub: ByteArray, val fingerprint: String, val enrolledAt: Long) {
-    override fun equals(other: Any?) = other is HubConfig && other.url == url && other.name == name && other.deviceId == deviceId && other.fingerprint == fingerprint && other.enrolledAt == enrolledAt
-    override fun hashCode() = deviceId.hashCode() * 31 + url.hashCode()
+/** The hub this phone is enrolled with: where it is, who we are to it, the protocol (`bfs4` PQ or legacy `bfs3`), and the pinned server fingerprint. */
+data class HubConfig(val url: String, val name: String, val deviceId: String, val serverPub: ByteArray, val fingerprint: String, val enrolledAt: Long, val protocol: String = "bfs3") {
+    val isQuantumSafe: Boolean get() = protocol == "bfs4"
+    override fun equals(other: Any?) = other is HubConfig && other.url == url && other.name == name && other.deviceId == deviceId && other.fingerprint == fingerprint && other.enrolledAt == enrolledAt && other.protocol == protocol
+    override fun hashCode() = (deviceId.hashCode() * 31 + url.hashCode()) * 31 + protocol.hashCode()
 }
 
 /** What the Hub screen shows. [reachable] is null until the hub was tried; [lastError] is the newest failure (sync, live or publish). */
@@ -43,12 +44,19 @@ object HubUrls {
         val s = u.newBuilder().build().toString()
         return if (s.endsWith("/")) s else "$s/"
     }
-    /** `…/api/v1/<route>` → `…/api/v3/<route>` (the v1 route carried inside BFS3); other paths stay as they are. */
+    /** `…/api/v1/<route>` → `…/api/v3/<route>` (legacy BFS3); other paths stay as they are. */
     fun v3(url: HttpUrl): HttpUrl {
         val p = url.encodedPath
         val i = p.indexOf("/api/v1/")
         if (i < 0) return url
         return url.newBuilder().encodedPath(p.substring(0, i) + "/api/v3/" + p.substring(i + "/api/v1/".length)).build()
+    }
+    /** `…/api/v1/<route>` → `…/api/v4/<route>` (post-quantum VPN-less BFS4); other paths stay as they are. */
+    fun v4(url: HttpUrl): HttpUrl {
+        val p = url.encodedPath
+        val i = p.indexOf("/api/v1/")
+        if (i < 0) return url
+        return url.newBuilder().encodedPath(p.substring(0, i) + "/api/v4/" + p.substring(i + "/api/v1/".length)).build()
     }
     /** The request target T as on the wire: path + query exactly as encoded. */
     fun target(url: HttpUrl): String = url.encodedPath + (url.encodedQuery?.let { "?$it" } ?: "")
@@ -85,21 +93,40 @@ class HubStore @Inject constructor(@ApplicationContext private val ctx: Context)
     }
     private fun readConfig(): HubConfig? {
         val id = prefs.getString(K_DEVICE, null) ?: return null
+        val proto = prefs.getString(K_PROTOCOL, "bfs3") ?: "bfs3"
+        if (proto == "bfs4") {
+            if (prefs.getString(K_PQ_RK, null).isNullOrBlank()) return null
+            return HubConfig(prefs.getString(K_URL, HubUrls.DEFAULT) ?: HubUrls.DEFAULT, prefs.getString(K_NAME, "") ?: "", id, ByteArray(0), prefs.getString(K_FP, "") ?: "", prefs.getLong(K_ENROLLED, 0), protocol = "bfs4")
+        }
         val spk = prefs.getString(K_SPK, null)?.let { runCatching { Bfs3.unb64u(it) }.getOrNull() } ?: return null
         if (prefs.getString(K_DSK, null) == null) return null
-        return HubConfig(prefs.getString(K_URL, HubUrls.DEFAULT) ?: HubUrls.DEFAULT, prefs.getString(K_NAME, "") ?: "", id, spk, prefs.getString(K_FP, "") ?: "", prefs.getLong(K_ENROLLED, 0))
+        return HubConfig(prefs.getString(K_URL, HubUrls.DEFAULT) ?: HubUrls.DEFAULT, prefs.getString(K_NAME, "") ?: "", id, spk, prefs.getString(K_FP, "") ?: "", prefs.getLong(K_ENROLLED, 0), protocol = "bfs3")
     }
     fun config(): HubConfig? = if (loaded) cached else { load(); cached }
     /** The device private key — only the BFS3 client asks for it, to derive the root key. */
     internal fun deviceKey(): ByteArray? = prefs.getString(K_DSK, null)?.let { Bfs3.unb64u(it) }
+    /** The 512-bit BFS4 root key (base64url) — only the BFS4 PQ client reads it. */
+    internal fun pqRootKeyB64(): String? = prefs.getString(K_PQ_RK, null)?.takeIf { it.isNotBlank() }
 
-    /** A fresh enrolment: new keys, counter from 1, cursors from the start. Written synchronously. */
+    /** A fresh legacy BFS3 enrolment: new keys, counter from 1, cursors from the start. Written synchronously. */
     @Synchronized fun save(cfg: HubConfig, deviceSk: ByteArray) {
         val ok = prefs.edit().clear()
+            .putString(K_PROTOCOL, "bfs3")
             .putString(K_URL, cfg.url).putString(K_NAME, cfg.name).putString(K_DEVICE, cfg.deviceId).putString(K_SPK, Bfs3.b64u(cfg.serverPub))
             .putString(K_FP, cfg.fingerprint).putLong(K_ENROLLED, cfg.enrolledAt).putString(K_DSK, Bfs3.b64u(deviceSk)).putLong(K_COUNTER, 0)
             .commit()
         if (!ok) throw IOException("could not store the hub enrolment")
+        load()
+    }
+    /** A fresh post-quantum BFS4 enrolment (ML-KEM-1024 + X25519 / ML-DSA-87 + Ed25519). Written synchronously. */
+    @Synchronized fun saveBfs4(cfg: HubConfig, rootKeyB64: String, deviceSigSkJson: String) {
+        val ok = prefs.edit().clear()
+            .putString(K_PROTOCOL, "bfs4")
+            .putString(K_URL, cfg.url).putString(K_NAME, cfg.name).putString(K_DEVICE, cfg.deviceId)
+            .putString(K_FP, cfg.fingerprint).putLong(K_ENROLLED, cfg.enrolledAt)
+            .putString(K_PQ_RK, rootKeyB64).putString(K_PQ_SIG_SK, deviceSigSkJson).putLong(K_COUNTER, 0)
+            .commit()
+        if (!ok) throw IOException("could not store the PQ hub enrolment")
         load()
     }
     @Synchronized fun setUrl(url: String) {
@@ -154,6 +181,7 @@ class HubStore @Inject constructor(@ApplicationContext private val ctx: Context)
         const val FILE = "beaconfix_hub"
         private const val K_URL = "url"; private const val K_NAME = "name"; private const val K_DEVICE = "deviceId"; private const val K_SPK = "serverPub"
         private const val K_FP = "fingerprint"; private const val K_ENROLLED = "enrolledAt"; private const val K_DSK = "deviceSk"; private const val K_COUNTER = "counterReserved"
+        private const val K_PROTOCOL = "protocol"; private const val K_PQ_RK = "pqRootKeyB64"; private const val K_PQ_SIG_SK = "pqDeviceSigSk"
         private const val K_CURSOR = "pullCursor"; private const val K_FIX_CURSOR = "fixCursor"; private const val K_PLATE_CURSOR = "plateCursor"
         private const val K_SYNC_AT = "lastSyncAt"; private const val K_SYNC_TEXT = "lastSyncText"; private const val K_ERR = "lastError"; private const val K_ERR_AT = "lastErrorAt"
         private const val K_PUB_AT = "lastPublishAt"; private const val K_CONTACT_AT = "lastContactAt"

@@ -1,0 +1,27 @@
+[package]
+name = "beaconfix-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BeaconFix post-quantum crypto engine: BFS4 (ML-KEM-1024+X25519, ML-DSA-87+Ed25519, XChaCha20-Poly1305+AES-256-GCM cascade), BFS3 compat, and ScutePack v3 (bfsp3:) containers."
+
+[dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
+fips203.workspace = true
+fips204.workspace = true
+flate2.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true

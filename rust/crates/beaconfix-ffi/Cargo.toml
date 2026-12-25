@@ -1,0 +1,18 @@
+[package]
+name = "beaconfix-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Android JNI library for BeaconFix (BFS4 PQ client, ScutePack v3, Rust heatmap rasterizer)."
+
+[lib]
+name = "beaconfix_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64.workspace = true
+beaconfix-core = { path = "../beaconfix-core", default-features = false }
+beaconfix-crypto = { path = "../beaconfix-crypto" }
+jni.workspace = true
+serde.workspace = true
+serde_json.workspace = true

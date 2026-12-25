@@ -147,3 +147,32 @@ BFS3 as ordinary sealed routes: docs/HUB.md.
 - Node side (desktop): `beaconfix --enroll 'bfs3:…'` (or the tray's "Connect to hub…"); `D_sk` is sealed with
   the map-database key in that node's encrypted database; the request counter is reserved 64 ahead in the
   database, and after an unauthenticated `401` the client jumps it by 256 (recovers from a lost reservation).
+
+## BFS4 (Post-Quantum, VPN-Less Transport)
+
+BFS4 removes the requirement to run an on-phone WireGuard VPN for hub sync and telemetry. The Rust hub (`rust/crates/beaconfix-hub`) listens on loopback HTTP behind a public HTTPS reverse proxy (Caddy 2.9+ or Cloudflare) terminating TLS 1.3 with hybrid `X25519MLKEM768` key exchange. See `deploy/Caddyfile.pq`, `deploy/beaconfix-hub-rs.service`, and `deploy/beaconfix-hub-rs.env`.
+
+The `/api/v3/*` BFS3 endpoints remain active alongside `/api/v4/*` so existing clients keep working during cutover.
+
+### Primitives (Rust workspace: `rust/crates/beaconfix-crypto`)
+
+Shared across `beaconfix-hub`, `beaconfix-node`, and the Android JNI library `libbeaconfix_native.so` (`beaconfix-ffi`, exported to `org.sworrl.beaconfix.core.BeaconFixNative`):
+
+- Key encapsulation: hybrid `ML-KEM-1024` (FIPS 203) + `X25519`
+- Signatures: hybrid `ML-DSA-87` (FIPS 204) + `Ed25519`
+- Key derivation: `HKDF-SHA-512` producing 512-bit master and per-message session keys
+- Authenticated encryption: dual-cipher cascade (`XChaCha20-Poly1305` outer + `AES-256-GCM` inner)
+- Replay protection: persistent 128-bit sliding counter window per device
+- Audit trail: SHA-512 hash-chained `audit_log` table in SQLite WAL (`beaconfix-core`), verified via `beaconfix-hub audit-verify`
+- Vault containers: ScutePack v3 (`bfsp3:`) double `XChaCha20-Poly1305` with deflate, keyed Fisher-Yates TLV opcodes, chaff, power-of-2 buckets, HMAC-SHA256 frame tag, and SHA-256 Merkle root
+
+### Routes and Headers
+
+- Enrollment: `POST /api/v4/enroll` using a single-use `bfs4:` invite. Both device and hub verify hybrid `ML-DSA-87` + `Ed25519` proofs before saving enrollment.
+- Sealed RPC: `/api/v4/<route>` with headers `X-BF4-Device`, `X-BF4-Counter`, `X-BF4-Time`, `X-BF4-Seal` (for bodiless GET/DELETE), and `Content-Type: application/vnd.beaconfix.bfs4`.
+- Event stream: `GET /api/v4/stream` (SSE events sealed with cascade AEAD).
+- Health check: `GET /healthz`. Admin endpoints remain loopback-only (`127.0.0.1:47831`) and are not exposed by `deploy/Caddyfile.pq`.
+
+### Desktop Migration Status
+
+Phase 1 covers the 7-crate Rust workspace (`beaconfix-crypto`, `beaconfix-core`, `beaconfix-hub`, `beaconfix-node`, `beaconfix-bridge`, `beaconfix-agent`, `beaconfix-ffi`), Android native JNI integration (`arm64-v8a` and `armeabi-v7a`), zero-WebView native radar, native heatmap overlay, Doom power HUD, and hardware battery telemetry. Phase 2 covers porting the Linux Qt6 GUI (`src/`, ~45k LOC) and Windows C# GUI (`windows/`, ~15.3k LOC) to Rust.
