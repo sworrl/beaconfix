@@ -26,7 +26,7 @@ object DevFlags {
         job = scope.launch {
             combine(prefs.simOffline, prefs.simNoDesktop, prefs.devAutomation) { off, noDesk, dev -> Triple(off, noDesk, dev) }
                 .collect { (off, noDesk, dev) ->
-                    val allowed = BuildConfig.DEBUG || dev
+                    val allowed = dev
                     simOffline = allowed && off
                     simNoDesktop = allowed && noDesk
                 }

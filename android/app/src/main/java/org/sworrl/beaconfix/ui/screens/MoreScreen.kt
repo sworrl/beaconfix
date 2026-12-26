@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LocalHospital
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Router
@@ -73,6 +74,7 @@ val MORE = listOf(
     MoreItem("esp_nodes", Icons.Default.RssFeed, Green, "Mesh & Hardware Nodes", "LoRa mesh topology, Heltec V3 & ESP32 monitor nodes, and battery telemetry"),
     MoreItem("identity", Icons.Default.Fingerprint, Magenta, "Identity", "Your key pair: export, link, devices"),
     MoreItem("widgets", Icons.Default.GridView, Gold, "Widgets", "Preview and pin home-screen widgets"),
+    MoreItem("themes", Icons.Default.Palette, Magenta, "Themes & Appearance", "Dynamic Material You Dark, Solar Shift, DOOM Reactive, OLED Stealth, NVG, Synthwave & more"),
     MoreItem("settings", Icons.Default.Settings, Slate, "Settings", "Collector, home networks, desktops, privacy"),
 )
 

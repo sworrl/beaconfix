@@ -4,7 +4,7 @@
     <application>
         <activity
             android:name=".alpr.AlprDebugActivity"
-            android:exported="true"
+            android:exported="false"
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />

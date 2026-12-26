@@ -62,6 +62,8 @@ android {
         }
     }
 
+    val allowDebuggable = (project.findProperty("beaconfixDebuggable") as String?)?.toBoolean() == true
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -71,7 +73,10 @@ android {
         }
         debug {
             applicationIdSuffix = ".debug"
-            isDebuggable = true
+            isDebuggable = allowDebuggable
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro", "alpr-proguard-rules.pro")
         }
     }
 

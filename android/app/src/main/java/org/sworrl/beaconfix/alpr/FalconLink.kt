@@ -69,12 +69,13 @@ sealed interface Call<out T> {
  */
 @Singleton
 class FalconLink @Inject constructor(@ApplicationContext private val ctx: Context, private val status: AlprStatus) {
-    private val sp: SharedPreferences by lazy {
+    private val sp: SharedPreferences? by lazy {
+        runCatching { ctx.deleteSharedPreferences("alpr_falcon_fallback") }
         runCatching {
             val key = MasterKey.Builder(ctx).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
             EncryptedSharedPreferences.create(ctx, "alpr_falcon", key,
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV, EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM)
-        }.getOrElse { Log.w(TAG, "encrypted prefs unavailable", it); ctx.getSharedPreferences("alpr_falcon_fallback", Context.MODE_PRIVATE) }
+        }.onFailure { Log.e(TAG, "encrypted prefs unavailable; refusing plaintext token storage", it) }.getOrNull()
     }
     private val state = MutableStateFlow(FalconPairing())
     val pairing: StateFlow<FalconPairing> get() { ensureLoaded(); return state.asStateFlow() }
@@ -84,23 +85,24 @@ class FalconLink @Inject constructor(@ApplicationContext private val ctx: Contex
         if (loaded) return
         synchronized(this) {
             if (loaded) return
-            state.value = FalconPairing(
-                urls = sp.getString("urls", "").orEmpty().split('\n').filter { it.isNotBlank() },
-                serverName = sp.getString("server_name", "").orEmpty(), deviceId = sp.getString("device_id", "").orEmpty(),
-                cameraId = sp.getString("camera_id", "").orEmpty(), cameraName = sp.getString("camera_name", "").orEmpty(),
-                preferred = sp.getString("preferred", "").orEmpty(), revoked = sp.getBoolean("revoked", false), pairedAtMs = sp.getLong("paired_at", 0),
+            val prefs = sp
+            state.value = if (prefs == null) FalconPairing() else FalconPairing(
+                urls = prefs.getString("urls", "").orEmpty().split('\n').filter { it.isNotBlank() },
+                serverName = prefs.getString("server_name", "").orEmpty(), deviceId = prefs.getString("device_id", "").orEmpty(),
+                cameraId = prefs.getString("camera_id", "").orEmpty(), cameraName = prefs.getString("camera_name", "").orEmpty(),
+                preferred = prefs.getString("preferred", "").orEmpty(), revoked = prefs.getBoolean("revoked", false), pairedAtMs = prefs.getLong("paired_at", 0),
             )
             loaded = true
         }
     }
 
-    private fun token() = sp.getString("token", "").orEmpty()
+    private fun token() = sp?.getString("token", "").orEmpty()
 
     private fun save(p: FalconPairing, token: String? = null) {
-        sp.edit().putString("urls", p.urls.joinToString("\n")).putString("server_name", p.serverName).putString("device_id", p.deviceId)
-            .putString("camera_id", p.cameraId).putString("camera_name", p.cameraName).putString("preferred", p.preferred)
-            .putBoolean("revoked", p.revoked).putLong("paired_at", p.pairedAtMs)
-            .apply { if (token != null) putString("token", token) }.apply()
+        sp?.edit()?.putString("urls", p.urls.joinToString("\n"))?.putString("server_name", p.serverName)?.putString("device_id", p.deviceId)
+            ?.putString("camera_id", p.cameraId)?.putString("camera_name", p.cameraName)?.putString("preferred", p.preferred)
+            ?.putBoolean("revoked", p.revoked)?.putLong("paired_at", p.pairedAtMs)
+            ?.apply { if (token != null) putString("token", token) }?.apply()
         state.value = p
     }
 
@@ -135,7 +137,7 @@ class FalconLink @Inject constructor(@ApplicationContext private val ctx: Contex
 
     fun removeUrl(u: String) { ensureLoaded(); val p = state.value; save(p.copy(urls = p.urls - u, preferred = if (p.preferred == u) "" else p.preferred)) }
 
-    fun forget() { sp.edit().clear().apply(); state.value = FalconPairing() }
+    fun forget() { sp?.edit()?.clear()?.apply(); state.value = FalconPairing() }
 
     private fun markRevoked() { ensureLoaded(); if (!state.value.revoked) save(state.value.copy(revoked = true)) }
 

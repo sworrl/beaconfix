@@ -72,7 +72,7 @@ class InspectionViewModel @Inject constructor(
         }
         runCatching {
             val chooser = Intent.createChooser(intent, "Open in OsmAnd / Organic Maps")
-            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             context.startActivity(chooser)
         }
     }

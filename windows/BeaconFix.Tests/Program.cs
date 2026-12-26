@@ -33,6 +33,8 @@ internal static class Program
         WidgetViewCycleAndSettings();
         SnapshotExtendedFields();
         TaskbarWidgetLayoutTests();
+        PlaceNameFormatterTests();
+        FullscreenDetectionTests();
 
         Console.WriteLine();
         Console.WriteLine($"{_passed} passed, {_failed} failed");
@@ -572,6 +574,71 @@ internal static class Program
 
         var emptyRect = TaskbarWidgetLayout.NormalizeUiaHorizontalBounds(double.NaN, 2290, 900, 2380, 0, 2280, 3840, 2400, 2.5);
         Check(emptyRect is null, "NaN UIA rect rejected");
+    }
+
+    private static void PlaceNameFormatterTests()
+    {
+        var meadowbrook = new LocationSnapshot
+        {
+            Place = "100 Oak Street, Meadowbrook Township, OH",
+            City = "Meadowbrook Township",
+            Region = "Ohio",
+        };
+        Equal("OH", PlaceNameFormatter.FormatRegionShort("Ohio"), "Ohio abbreviates to OH");
+        Equal("Meadowbrook Township, OH", PlaceNameFormatter.FormatShortPlace(meadowbrook, compact: false), "full tier preserves Meadowbrook Township");
+        Equal("Meadowbrook Twp, OH", PlaceNameFormatter.FormatShortPlace(meadowbrook, compact: true), "compact tier abbreviates Township to Twp");
+        Equal("Riverton", PlaceNameFormatter.AbbreviateMunicipality("Township of Riverton"), "leading Township of stripped");
+        Equal("St. Clearfield", PlaceNameFormatter.AbbreviateMunicipality("Saint Clearfield"), "long Saint name shortened");
+        Equal("Cedar Ridge Boro", PlaceNameFormatter.AbbreviateMunicipality("Cedar Ridge Borough"), "Borough shortened to Boro");
+        Equal("Overcast · Meadowbrook Twp",
+            PlaceNameFormatter.FormatTravelConditionLine("Overcast", "Meadowbrook Township", "30°", 2.0, compact: false),
+            "condition comes before long travel city");
+        Equal("Feels 28° · Meadowbrook Twp",
+            PlaceNameFormatter.FormatTravelConditionLine("Clear", "Meadowbrook Township", "28°", 8.0, compact: true),
+            "feels-like divergence stays first when >=5F");
+    }
+
+    private static void FullscreenDetectionTests()
+    {
+        // Borderless DX12 fullscreen game covering 3840x2400 monitor (1px inset tolerated)
+        var borderlessGame = new FullscreenWindowInfo(
+            IsVisible: true, IsMinimized: false, IsCloaked: false, IsOwnOrShell: false, IsClickThroughOverlay: false,
+            IsMaximized: false, HasCaptionAndThickFrame: false,
+            Left: 1, Top: 1, Right: 3839, Bottom: 2399);
+        Check(TaskbarWidgetLayout.IsFullscreenAppWindow(borderlessGame, 0, 0, 3840, 2400, taskbarIsAutoHide: false),
+            "borderless DX12 fullscreen with 1px tolerance detected");
+        Check(TaskbarWidgetLayout.ShouldHideForFullscreen(false, true, 0, true, false),
+            "hides when foreground is borderless fullscreen game");
+
+        // QUNS_RUNNING_D3D_FULL_SCREEN (3) hides even if rect probe missed
+        Check(TaskbarWidgetLayout.ShouldHideForFullscreen(false, true, (int)UserNotificationState.RunningD3dFullScreen, false, false),
+            "QUNS_RUNNING_D3D_FULL_SCREEN hides on active monitor");
+
+        // Start Menu / taskbar active overrides hiding
+        Check(!TaskbarWidgetLayout.ShouldHideForFullscreen(true, true, (int)UserNotificationState.RunningD3dFullScreen, true, true),
+            "shell/Start Menu foreground keeps widget visible");
+
+        // Normal maximized window stops above taskbar (height 2280 on 2400 monitor)
+        var normalMax = new FullscreenWindowInfo(
+            IsVisible: true, IsMinimized: false, IsCloaked: false, IsOwnOrShell: false, IsClickThroughOverlay: false,
+            IsMaximized: true, HasCaptionAndThickFrame: true,
+            Left: 0, Top: 0, Right: 3840, Bottom: 2280);
+        Check(!TaskbarWidgetLayout.IsFullscreenAppWindow(normalMax, 0, 0, 3840, 2400, taskbarIsAutoHide: false),
+            "normal maximized window does not hide widget");
+
+        // With auto-hide taskbar, a standard maximized caption/thickframe window should NOT trigger game-fullscreen hide
+        var autoHideMax = normalMax with { Bottom = 2400 };
+        Check(!TaskbarWidgetLayout.IsFullscreenAppWindow(autoHideMax, 0, 0, 3840, 2400, taskbarIsAutoHide: true),
+            "auto-hide maximized desktop window ignored");
+
+        // Click-through overlay (e.g. RTSS/Discord/Game Bar) ignored
+        var overlay = borderlessGame with { IsClickThroughOverlay = true };
+        Check(!TaskbarWidgetLayout.IsFullscreenAppWindow(overlay, 0, 0, 3840, 2400, taskbarIsAutoHide: false),
+            "click-through overlay ignored");
+
+        // Fullscreen game behind a small non-shell overlay/dialog still hides
+        Check(TaskbarWidgetLayout.ShouldHideForFullscreen(false, true, 0, false, occludedByBackgroundFullscreen: true),
+            "occluded background fullscreen game hides widget");
     }
 
     private static string OmReply(long t0, int n, Dictionary<string, object>? overrides = null)

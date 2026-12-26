@@ -25,3 +25,8 @@
 -dontwarn com.google.zxing.**
 # Native Rust JNI bridge
 -keep class org.sworrl.beaconfix.core.BeaconFixNative { *; }
+# Strip verbose/debug log calls from minified builds
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+}

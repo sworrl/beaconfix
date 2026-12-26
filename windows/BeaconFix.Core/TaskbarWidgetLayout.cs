@@ -187,4 +187,242 @@ public static class TaskbarWidgetLayout
 
         return (leftPhys, rightPhys);
     }
+
+    public static bool IsWindowCoveringMonitor(
+        int winLeft,
+        int winTop,
+        int winRight,
+        int winBottom,
+        int monLeft,
+        int monTop,
+        int monRight,
+        int monBottom,
+        int tolerancePx = 2)
+    {
+        if (winRight <= winLeft || winBottom <= winTop)
+            return false;
+
+        return winLeft <= monLeft + tolerancePx &&
+               winTop <= monTop + tolerancePx &&
+               winRight >= monRight - tolerancePx &&
+               winBottom >= monBottom - tolerancePx;
+    }
+
+    public static bool IsFullscreenAppWindow(
+        FullscreenWindowInfo win,
+        int monLeft,
+        int monTop,
+        int monRight,
+        int monBottom,
+        bool taskbarIsAutoHide)
+    {
+        if (!win.IsVisible || win.IsMinimized || win.IsCloaked || win.IsOwnOrShell || win.IsClickThroughOverlay)
+            return false;
+
+        if (!IsWindowCoveringMonitor(win.Left, win.Top, win.Right, win.Bottom, monLeft, monTop, monRight, monBottom, tolerancePx: 2))
+            return false;
+
+        // With an auto-hidden taskbar, a normal maximized desktop window spans the entire monitor too.
+        if (taskbarIsAutoHide && win.IsMaximized && win.HasCaptionAndThickFrame)
+            return false;
+
+        return true;
+    }
+
+    public static bool ShouldHideForFullscreen(
+        bool foregroundIsShellOrOwn,
+        bool foregroundOnThisMonitor,
+        int qunsState,
+        bool foregroundMatchesFullscreen,
+        bool occludedByBackgroundFullscreen)
+    {
+        if (foregroundIsShellOrOwn)
+            return false;
+
+        if (foregroundOnThisMonitor &&
+            qunsState is (int)UserNotificationState.RunningD3dFullScreen or (int)UserNotificationState.PresentationMode)
+            return true;
+
+        if (qunsState == (int)UserNotificationState.Busy &&
+            (foregroundMatchesFullscreen || occludedByBackgroundFullscreen))
+            return true;
+
+        return foregroundMatchesFullscreen || occludedByBackgroundFullscreen;
+    }
+}
+
+public enum UserNotificationState
+{
+    NotPresent = 1,
+    Busy = 2,
+    RunningD3dFullScreen = 3,
+    PresentationMode = 4,
+    AcceptsNotifications = 5,
+    QuietTime = 6,
+    App = 7,
+}
+
+public readonly record struct FullscreenWindowInfo(
+    bool IsVisible,
+    bool IsMinimized,
+    bool IsCloaked,
+    bool IsOwnOrShell,
+    bool IsClickThroughOverlay,
+    bool IsMaximized,
+    bool HasCaptionAndThickFrame,
+    int Left,
+    int Top,
+    int Right,
+    int Bottom);
+
+/// <summary>
+/// Shared municipality and region shortening helpers for Windows taskbar, flyout, hover, and widget surfaces.
+/// </summary>
+public static class PlaceNameFormatter
+{
+    private static readonly Dictionary<string, string> RegionCodes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Alabama"] = "AL", ["Alaska"] = "AK", ["Arizona"] = "AZ", ["Arkansas"] = "AR",
+        ["California"] = "CA", ["Colorado"] = "CO", ["Connecticut"] = "CT", ["Delaware"] = "DE",
+        ["District of Columbia"] = "DC", ["Florida"] = "FL", ["Georgia"] = "GA", ["Hawaii"] = "HI",
+        ["Idaho"] = "ID", ["Illinois"] = "IL", ["Indiana"] = "IN", ["Iowa"] = "IA",
+        ["Kansas"] = "KS", ["Kentucky"] = "KY", ["Louisiana"] = "LA", ["Maine"] = "ME",
+        ["Maryland"] = "MD", ["Massachusetts"] = "MA", ["Michigan"] = "MI", ["Minnesota"] = "MN",
+        ["Mississippi"] = "MS", ["Missouri"] = "MO", ["Montana"] = "MT", ["Nebraska"] = "NE",
+        ["Nevada"] = "NV", ["New Hampshire"] = "NH", ["New Jersey"] = "NJ", ["New Mexico"] = "NM",
+        ["New York"] = "NY", ["North Carolina"] = "NC", ["North Dakota"] = "ND", ["Ohio"] = "OH",
+        ["Oklahoma"] = "OK", ["Oregon"] = "OR", ["Pennsylvania"] = "PA", ["Rhode Island"] = "RI",
+        ["South Carolina"] = "SC", ["South Dakota"] = "SD", ["Tennessee"] = "TN", ["Texas"] = "TX",
+        ["Utah"] = "UT", ["Vermont"] = "VT", ["Virginia"] = "VA", ["Washington"] = "WA",
+        ["West Virginia"] = "WV", ["Wisconsin"] = "WI", ["Wyoming"] = "WY",
+        ["Alberta"] = "AB", ["British Columbia"] = "BC", ["Manitoba"] = "MB", ["New Brunswick"] = "NB",
+        ["Newfoundland and Labrador"] = "NL", ["Nova Scotia"] = "NS", ["Ontario"] = "ON",
+        ["Prince Edward Island"] = "PE", ["Quebec"] = "QC", ["Saskatchewan"] = "SK",
+    };
+
+    private static readonly (string Prefix, int TrimLen)[] LeadingPrefixes =
+    [
+        ("Township of ", 12),
+        ("Borough of ", 11),
+        ("Village of ", 11),
+        ("Town of ", 8),
+        ("City of ", 8),
+    ];
+
+    private static readonly (string Suffix, string Replacement)[] TrailingSuffixes =
+    [
+        (" Charter Township", " Twp"),
+        (" Township", " Twp"),
+        (" Borough", " Boro"),
+        (" Unincorporated", ""),
+        (" CDP", ""),
+    ];
+
+    public static string FormatRegionShort(string? region)
+    {
+        var trimmed = region?.Trim() ?? "";
+        if (trimmed.Length == 0) return "";
+        if (RegionCodes.TryGetValue(trimmed, out var code))
+            return code;
+        if (trimmed.Length <= 3)
+            return trimmed.ToUpperInvariant();
+        if (trimmed.Contains(' '))
+        {
+            var initials = string.Concat(trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                .Select(p => char.ToUpperInvariant(p[0])));
+            if (initials.Length is >= 2 and <= 3)
+                return initials;
+        }
+        return trimmed;
+    }
+
+    public static string AbbreviateMunicipality(string? name)
+    {
+        var s = name?.Trim() ?? "";
+        if (s.Length == 0) return "";
+
+        foreach (var (prefix, trimLen) in LeadingPrefixes)
+        {
+            if (s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && s.Length > trimLen)
+            {
+                s = s[trimLen..].Trim();
+                break;
+            }
+        }
+
+        foreach (var (suffix, replacement) in TrailingSuffixes)
+        {
+            if (s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && s.Length > suffix.Length)
+            {
+                s = (s[..^suffix.Length] + replacement).Trim();
+                break;
+            }
+        }
+
+        if (s.Length > 14)
+        {
+            if (s.StartsWith("Saint ", StringComparison.OrdinalIgnoreCase))
+                s = "St. " + s[6..];
+            else if (s.StartsWith("Mount ", StringComparison.OrdinalIgnoreCase))
+                s = "Mt. " + s[6..];
+            else if (s.StartsWith("Fort ", StringComparison.OrdinalIgnoreCase))
+                s = "Ft. " + s[5..];
+        }
+
+        return s;
+    }
+
+    public static string FormatShortPlace(LocationSnapshot loc, string? overrideLabel = null, bool compact = false)
+    {
+        if (!string.IsNullOrWhiteSpace(overrideLabel))
+            return overrideLabel.Trim();
+
+        var city = loc.City?.Trim() ?? "";
+        if (compact && city.Length > 0)
+            city = AbbreviateMunicipality(city);
+
+        var regionShort = FormatRegionShort(loc.Region);
+        if (city.Length > 0 && regionShort.Length > 0)
+            return $"{city}, {regionShort}";
+        if (city.Length > 0)
+            return city;
+
+        var place = loc.Place?.Trim() ?? "";
+        if (place.Length == 0)
+            return "BeaconFix";
+
+        var lastComma = place.LastIndexOf(',');
+        if (lastComma > 0 && lastComma < place.Length - 1)
+        {
+            var head = place[..lastComma].Trim();
+            var tail = place[(lastComma + 1)..].Trim();
+            var tailShort = RegionCodes.TryGetValue(tail, out var mapped) ? mapped : tail;
+            if (compact)
+                head = AbbreviateMunicipality(head);
+            return $"{head}, {tailShort}";
+        }
+
+        return compact ? AbbreviateMunicipality(place) : place;
+    }
+
+    public static string FormatTravelConditionLine(
+        string condition,
+        string? city,
+        string? feelsShort,
+        double feelsDiffF,
+        bool compact)
+    {
+        var cond = string.IsNullOrWhiteSpace(condition) ? "Updating..." : condition.Trim();
+        var rawCity = city?.Trim() ?? "";
+        var shortCity = rawCity.Length > 0 ? AbbreviateMunicipality(rawCity) : "";
+        var hasFeels = feelsDiffF >= 5.0 && !string.IsNullOrWhiteSpace(feelsShort);
+
+        if (hasFeels && shortCity.Length > 0)
+            return compact ? $"Feels {feelsShort} · {shortCity}" : $"Feels {feelsShort} · {shortCity}";
+        if (hasFeels)
+            return $"{cond} · Feels {feelsShort}";
+        if (shortCity.Length > 0)
+            return $"{cond} · {shortCity}";
+        return cond;
+    }
 }

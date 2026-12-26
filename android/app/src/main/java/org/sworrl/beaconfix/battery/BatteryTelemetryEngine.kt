@@ -144,6 +144,7 @@ class BatteryTelemetryEngine @Inject constructor(
     private val tierStats = HashMap<String, TierDrainStat>()
 
     // Per-subsystem energy counters (micro-watt-hours accumulated since app start)
+    private val counterLock = Any()
     private var gpsFixes = 0L; private var gpsUwh = 0.0
     private var wifiScans = 0L; private var wifiUwh = 0.0
     private var rttBursts = 0L; private var rttUwh = 0.0
@@ -159,47 +160,53 @@ class BatteryTelemetryEngine @Inject constructor(
         scope.launch {
             while (isActive) {
                 runCatching { sampleNow() }
-                delay(2_000L)
+                delay(if (pm?.isInteractive == true) 2_000L else 30_000L)
             }
         }
     }
 
-    fun recordGpsFix(highPower: Boolean = true) {
+    fun recordGpsFix(highPower: Boolean = true) = synchronized(counterLock) {
         gpsFixes++
         gpsUwh += if (highPower) 85.0 else 18.0
     }
 
-    fun recordWifiScan() {
+    fun recordWifiScan() = synchronized(counterLock) {
         wifiScans++
         wifiUwh += 110.0
     }
 
-    fun recordRttBurst() {
+    fun recordRttBurst() = synchronized(counterLock) {
         rttBursts++
         rttUwh += 45.0
     }
 
     fun recordBleActiveMs(ms: Long) {
         if (ms <= 0L) return
-        bleActiveMs += ms
-        bleUwh += (ms / 1000.0) * 14.0
+        synchronized(counterLock) {
+            bleActiveMs += ms
+            bleUwh += (ms / 1000.0) * 14.0
+        }
     }
 
-    fun recordAlprFrame() {
+    fun recordAlprFrame() = synchronized(counterLock) {
         alprFrames++
         alprUwh += 340.0
     }
 
     fun recordWakeLockMs(ms: Long) {
         if (ms <= 0L) return
-        wakeLockMs += ms
-        wakeUwh += (ms / 1000.0) * 42.0
+        synchronized(counterLock) {
+            wakeLockMs += ms
+            wakeUwh += (ms / 1000.0) * 42.0
+        }
     }
 
     fun recordHubSyncBytes(bytes: Long) {
         if (bytes <= 0L) return
-        syncBytes += bytes
-        syncUwh += (bytes / 1024.0) * 6.5
+        synchronized(counterLock) {
+            syncBytes += bytes
+            syncUwh += (bytes / 1024.0) * 6.5
+        }
     }
 
     suspend fun sampleNow(): BatteryTelemetryState {
@@ -300,14 +307,16 @@ class BatteryTelemetryEngine @Inject constructor(
 
         val uptimeHrs = ((now - startedAtMs).coerceAtLeast(1000L)) / 3_600_000.0
         fun mwOf(uwh: Double): Double = (uwh / 1000.0) / uptimeHrs
-        val rawSubs = listOf(
-            Triple("gps", "GPS / Location", mwOf(gpsUwh) to gpsFixes),
-            Triple("wifi", "Wi-Fi Scans & RTT", mwOf(wifiUwh + rttUwh) to (wifiScans + rttBursts)),
-            Triple("ble", "BLE / Mesh Nodes", mwOf(bleUwh) to (bleActiveMs / 1000L)),
-            Triple("alpr", "ALPR Camera / ONNX", mwOf(alprUwh) to alprFrames),
-            Triple("wake", "CPU Wakelock", mwOf(wakeUwh) to (wakeLockMs / 1000L)),
-            Triple("sync", "Hub PQ / LAN Sync", mwOf(syncUwh) to (syncBytes / 1024L)),
-        )
+        val rawSubs = synchronized(counterLock) {
+            listOf(
+                Triple("gps", "GPS / Location", mwOf(gpsUwh) to gpsFixes),
+                Triple("wifi", "Wi-Fi Scans & RTT", mwOf(wifiUwh + rttUwh) to (wifiScans + rttBursts)),
+                Triple("ble", "BLE / Mesh Nodes", mwOf(bleUwh) to (bleActiveMs / 1000L)),
+                Triple("alpr", "ALPR Camera / ONNX", mwOf(alprUwh) to alprFrames),
+                Triple("wake", "CPU Wakelock", mwOf(wakeUwh) to (wakeLockMs / 1000L)),
+                Triple("sync", "Hub PQ / LAN Sync", mwOf(syncUwh) to (syncBytes / 1024L)),
+            )
+        }
         val totalSubMw = rawSubs.sumOf { it.third.first }.coerceAtLeast(0.01)
         val subsystems = rawSubs.map { (id, lbl, pair) ->
             SubsystemPower(

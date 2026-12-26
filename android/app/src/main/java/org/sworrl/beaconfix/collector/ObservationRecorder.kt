@@ -1,6 +1,8 @@
 package org.sworrl.beaconfix.collector
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import org.sworrl.beaconfix.data.Prefs
 import org.sworrl.beaconfix.data.db.ApEntity
 import org.sworrl.beaconfix.data.db.AppDatabase
@@ -63,7 +65,7 @@ class ObservationRecorder @Inject constructor(
             }
         }
     }
-    suspend fun scanAndRecord(fresh: Boolean): Int {
+    suspend fun scanAndRecord(fresh: Boolean): Int = withContext(Dispatchers.Default) {
         val scan = if (fresh) scanner.scan() else scanner.latest()
         val now = System.currentTimeMillis()
         val history = HashMap(status.state.value.history)
@@ -74,7 +76,7 @@ class ObservationRecorder @Inject constructor(
             rttHeard = heardRtt.size, rttHeardAz = responders.count { r -> apRtt.isAz(r) }, rttAnswered = answeredOf(it.rttRanges, heardRtt, now)) }
         widgets.note("scan: ${scan.size} beacons heard")
         widgets.touch("scan")
-        if (scan.isEmpty()) return 0
+        if (scan.isEmpty()) return@withContext 0
         val homePatterns = prefs.homePatterns.first()
         val connected = scanner.connectedBssid()
         // upsert AP rows
@@ -93,7 +95,7 @@ class ObservationRecorder @Inject constructor(
         val filtered = rawLoc?.let { motion.filterLocation(it) }
         if (filtered?.isRejectedJump == true) {
             status.update { it.copy(lastFixAt = now, lastFixAcc = rawLoc!!.accuracy.toDouble(), lastFixSource = "gps idle jump suppressed (${rawLoc.accuracy.toInt()} m)") }
-            return 0
+            return@withContext 0
         }
 
         val loc = filtered?.location ?: rawLoc
@@ -108,13 +110,13 @@ class ObservationRecorder @Inject constructor(
         if (fix == null) {
             val wifi = estimates.locateFromScan(scan.filter { !isHome(it, homePatterns) && it.bssid != connected })
             status.update { it.copy(skippedNoFix = it.skippedNoFix + 1, lastFixAt = if (wifi != null) now else it.lastFixAt, lastFixAcc = wifi?.acc ?: it.lastFixAcc, lastFixSource = if (wifi != null) "wifi (${wifi.method}, ${wifi.used} APs)" else it.lastFixSource) }
-            return 0
+            return@withContext 0
         }
 
         val maxAcc = prefs.maxFixAccM.first()
         if (fix.acc > maxAcc) {
             status.update { it.copy(lastFixAt = now, lastFixAcc = fix.acc, lastFixSource = "gps too coarse (${fix.acc.toInt()} m)") }
-            return 0
+            return@withContext 0
         }
 
         val privateMode = prefs.privateInspectionActive.first()
@@ -144,7 +146,7 @@ class ObservationRecorder @Inject constructor(
         if (!privateMode) {
             estimates.refit(scan.map { it.bssid }.filter { it != connected })
         }
-        return n
+        n
     }
 
     /** One RTT round at [fix] (ranging.ApRttRanger); the phone's calibrated offset only when ApRttMath.usableOffset takes it. */

@@ -30,6 +30,7 @@ import kotlinx.coroutines.launch
 class AlprDebugActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!org.sworrl.beaconfix.BuildConfig.DEBUG) { finish(); return }
         when (intent.getStringExtra("dashcam")) {
             "start" -> { alprEntry().alprSettings().update { it.copy(enabled = true) }; DashCamService.start(this) }
             "stop" -> { alprEntry().alprSettings().update { it.copy(enabled = false) }; DashCamService.stop(this) }

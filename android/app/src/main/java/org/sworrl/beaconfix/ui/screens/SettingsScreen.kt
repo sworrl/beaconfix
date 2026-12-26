@@ -41,13 +41,18 @@ fun SettingsScreen(
     onTrip: () -> Unit = {},
     onMap: () -> Unit = {},
     onDoom: () -> Unit = {},
+    onThemes: () -> Unit = {},
     vm: SettingsViewModel = hiltViewModel()
 ) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val ui by vm.ui.collectAsStateWithLifecycle()
+    val appTheme by vm.appTheme.collectAsStateWithLifecycle()
     val placesVm: SettingsPlacesViewModel = hiltViewModel()
     var home by remember(ui.home) { mutableStateOf(ui.home.joinToString("\n")) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+        InfoCard("Appearance & Dynamic Themes") {
+            ThemeQuickStrip(currentId = appTheme, onSelect = { vm.setAppTheme(it) }, onOpenAll = onThemes)
+        }
         SettingsPlacesSection(placesVm)
         SystemHealthCard(compact = false)
         org.sworrl.beaconfix.backup.BackupCard(onRestore = onImport, onIdentity = onIdentity)

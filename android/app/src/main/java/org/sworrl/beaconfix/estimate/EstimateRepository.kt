@@ -1,8 +1,11 @@
 package org.sworrl.beaconfix.estimate
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import org.sworrl.beaconfix.data.Prefs
 import org.sworrl.beaconfix.data.db.ApEntity
 import org.sworrl.beaconfix.data.db.AppDatabase
@@ -53,12 +56,13 @@ class EstimateRepository @Inject constructor(private val db: AppDatabase, privat
      * Without [force] (the collector, every scan) an AP refit less than [MIN_REFIT_INTERVAL_MS] ago is skipped; sync,
      * import and refitAll force. The fit itself is always the full one, so grades match the desktop for the same data.
      */
-    suspend fun refit(bssids: Collection<String>, announce: Boolean = true, force: Boolean = false): Int {
+    suspend fun refit(bssids: Collection<String>, announce: Boolean = true, force: Boolean = false): Int = withContext(Dispatchers.Default) {
         var updated = 0
         val pinned = anchors.pinned()
         val nowMs = System.currentTimeMillis()
         val cal = EstimatorCalibration.decode(runCatching { prefs.estimatorCalibration.first() }.getOrDefault(""))
         for (b in bssids.toSet()) {
+            yield()
             if (!force) { val last = lastRefit[b]; if (last != null && nowMs - last < MIN_REFIT_INTERVAL_MS) continue }
             lastRefit[b] = nowMs
             val ap = db.aps().get(b) ?: continue
@@ -70,7 +74,7 @@ class EstimateRepository @Inject constructor(private val db: AppDatabase, privat
             val fit = runCatching { Estimator.fitAp(samples, nowMs / 1000, optionsFor(ap, cal), ctx) }.getOrNull() ?: continue
             if (store(ap, fit, nowMs, obs, announce)) updated++
         }
-        return updated
+        updated
     }
     suspend fun refitAll(announce: Boolean = true): Int = refit(db.aps().allBssids(), announce, force = true)
 
@@ -105,7 +109,7 @@ class EstimateRepository @Inject constructor(private val db: AppDatabase, privat
     }
 
     /** Locate the phone from a scan, using APs with known positions; records a fix on success. */
-    suspend fun locateFromScan(scan: List<ScanSample>): PhoneFix? {
+    suspend fun locateFromScan(scan: List<ScanSample>): PhoneFix? = withContext(Dispatchers.Default) {
         val known = ArrayList<Known>()
         val pinned = anchors.pinned()          // anchored transmitters (the RV router, the desktop's antenna) enter with their survey accuracy
         for (s in scan) {
@@ -124,7 +128,7 @@ class EstimateRepository @Inject constructor(private val db: AppDatabase, privat
                 haveModel = ap.refDbm != null && ap.pathExp != null, bssid = s.bssid,
                 cxx = ap.cxx ?: 0.0, cxy = ap.cxy ?: 0.0, cyy = ap.cyy ?: 0.0, weight = weightFor(ap.grade)))
         }
-        if (known.isEmpty()) return null
+        if (known.isEmpty()) return@withContext null
         val fix = if (known.size == 1) {
             // one beacon: "near it", as far as its level says
             val k = known[0]
@@ -132,11 +136,11 @@ class EstimateRepository @Inject constructor(private val db: AppDatabase, privat
             PhoneFix(k.lat, k.lon, maxOf(k.acc, d) + 20, 1, "single-ap")
         } else {
             val s = Estimator.selfLocate(known)
-            if (!s.valid) return null
+            if (!s.valid) return@withContext null
             PhoneFix(s.lat, s.lon, s.acc, s.used, if (known.size >= 3) "wls" else "centroid", s.r95, s.integrity)
         }
         db.fixes().insert(FixEntity(time = System.currentTimeMillis(), lat = fix.lat, lon = fix.lon, acc = fix.acc, source = "phone-wifi", provider = fix.method))
-        return fix
+        fix
     }
 
     companion object {

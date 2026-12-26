@@ -76,6 +76,7 @@ class Prefs @Inject constructor(@ApplicationContext private val ctx: Context) {
         val heatmapRangeDays = intPreferencesKey("heatmap_range_days")
         val atlasUrl = stringPreferencesKey("atlas_url")
         val atlasKey = stringPreferencesKey("atlas_key")
+        val appTheme = stringPreferencesKey("app_theme")
     }
     val collectorOn: Flow<Boolean> = ctx.store.data.map { it[K.collectorOn] ?: false }
     val collectIntervalSec: Flow<Int> = ctx.store.data.map { it[K.collectInterval] ?: 60 }
@@ -213,6 +214,10 @@ class Prefs @Inject constructor(@ApplicationContext private val ctx: Context) {
     suspend fun setAtlasUrl(url: String) = ctx.store.edit { it[K.atlasUrl] = url.trim().trimEnd('/') }
     val atlasKey: Flow<String> = ctx.store.data.map { it[K.atlasKey] ?: "" }
     suspend fun setAtlasKey(key: String) = ctx.store.edit { it[K.atlasKey] = key.trim() }
+
+    /** App appearance theme ID (defaults to dark wallpaper-adaptive Material You). */
+    val appTheme: Flow<String> = ctx.store.data.map { it[K.appTheme] ?: "dynamic_you_dark" }
+    suspend fun setAppTheme(id: String) = ctx.store.edit { it[K.appTheme] = id }
 
     companion object {
         val UNITS = setOf("auto", "metric", "imperial")

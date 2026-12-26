@@ -14,7 +14,7 @@ namespace BeaconFix.Desktop.Controls;
 /// </summary>
 public sealed class TaskbarWeatherHoverCard : Window
 {
-    private const double CardDipWidth = 316;
+    private const double CardDipWidth = 340;
     private const double OuterMarginDip = 10;
 
     private readonly Border _outerShell;
@@ -82,7 +82,8 @@ public sealed class TaskbarWeatherHoverCard : Window
             FontSize = 12.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = Brushes.White,
-            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.Wrap,
+            MaxHeight = 38,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 8, 0),
         };
@@ -200,7 +201,9 @@ public sealed class TaskbarWeatherHoverCard : Window
         var w = snapshot.Weather;
         var cur = w.Current;
 
-        _placeText.Text = TaskbarWeatherWidget.FormatShortPlace(loc);
+        _placeText.Text = !string.IsNullOrWhiteSpace(loc.Place)
+            ? loc.Place.Trim()
+            : PlaceNameFormatter.FormatShortPlace(loc);
         _fixText.Text = loc.Source == "spectranode-lan"
             ? "STATION"
             : loc.Source == "ip"

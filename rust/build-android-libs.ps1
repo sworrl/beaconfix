@@ -9,11 +9,16 @@ if (-not (Test-Path "$NdkBin\aarch64-linux-android26-clang.cmd")) {
     throw "NDK clang linker not found at $NdkBin"
 }
 
+$RemapFlags = "--remap-path-prefix=$env:USERPROFILE=/user --remap-path-prefix=$Repo=/src"
+if ($env:CARGO_HOME) { $RemapFlags += " --remap-path-prefix=$env:CARGO_HOME=/cargo" }
+
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$NdkBin\aarch64-linux-android26-clang.cmd"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384 $RemapFlags"
 $env:CC_aarch64_linux_android = "$NdkBin\aarch64-linux-android26-clang.cmd"
 $env:AR_aarch64_linux_android = "$NdkBin\llvm-ar.exe"
 
 $env:CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER = "$NdkBin\armv7a-linux-androideabi26-clang.cmd"
+$env:CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384 $RemapFlags"
 $env:CC_armv7_linux_androideabi = "$NdkBin\armv7a-linux-androideabi26-clang.cmd"
 $env:AR_armv7_linux_androideabi = "$NdkBin\llvm-ar.exe"
 

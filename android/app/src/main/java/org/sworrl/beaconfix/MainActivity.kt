@@ -9,6 +9,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import android.content.Intent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -20,11 +21,22 @@ import org.sworrl.beaconfix.ui.theme.BeaconFixTheme
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     @javax.inject.Inject lateinit var ranging: org.sworrl.beaconfix.ranging.RangingRepository
+    @javax.inject.Inject lateinit var doomAudio: org.sworrl.beaconfix.doom.DoomAudioEngine
     override fun onStart() { super.onStart(); ranging.foreground(true) }
     /** Test hook: `--es rtt_bssid 4E:… --ei rtt_freq 5180 --ei rtt_bw 80 --ei rtt_center 5210 --es rtt_preamble vht` ranges that responder before the desktop serves /ranging/info. */
-    private fun rttHook(i: Intent) { i.getStringExtra("rtt_bssid")?.let { b -> ranging.overrideRtt(if (b == "off") null else org.sworrl.beaconfix.data.api.RttInfo(bssid = b.uppercase(), freqMHz = i.getIntExtra("rtt_freq", 2412), centerFreq0MHz = i.getIntExtra("rtt_center", 0), bandwidthMHz = i.getIntExtra("rtt_bw", 20), preamble = i.getStringExtra("rtt_preamble") ?: "ht", enabled = true)) } }
+    private fun rttHook(i: Intent) {
+        val b = i.getStringExtra("rtt_bssid") ?: return
+        lifecycleScope.launch {
+            if (!prefs.devAutomation.first()) return@launch
+            ranging.overrideRtt(if (b == "off") null else org.sworrl.beaconfix.data.api.RttInfo(bssid = b.uppercase(), freqMHz = i.getIntExtra("rtt_freq", 2412), centerFreq0MHz = i.getIntExtra("rtt_center", 0), bandwidthMHz = i.getIntExtra("rtt_bw", 20), preamble = i.getStringExtra("rtt_preamble") ?: "ht", enabled = true))
+        }
+    }
     override fun onStop() {
         super.onStop(); ranging.foreground(false)
+        if (!isChangingConfigurations) {
+            doomAudio.stopBgm()
+            runCatching { org.osmdroid.tileprovider.BitmapPool.getInstance().clearBitmapPool() }
+        }
         // Shown over the keyguard for an adb capture and now off screen (the screen went off, another app came up):
         // go away. Waking the phone must show the keyguard, not BeaconFix; and a stopped activity cannot be brought
         // back over the keyguard (its next intent would wait for a resume that never comes), so the next capture
@@ -35,7 +47,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
+        if (android.os.Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         // A launch is handled once. A recreated activity (rotation, dark theme at sunset, font scale, restore after the
         // process died) or a relaunch from Recents gets the same intent again: replaying it pushed another Help screen,
         // jumped to the map or reopened the share sheet.
@@ -45,9 +61,18 @@ class MainActivity : ComponentActivity() {
             launch.value = incoming(intent, LaunchArgs.from(intent)); rttHook(intent); simHook(intent)
         }
         // Screenshot automation over adb only (`--ez show_when_locked true`): lets the activity draw over the lock screen for this launch
-        // (a rotation or theme change keeps it for that launch).
-        lockScreen(if (fresh) intent.getBooleanExtra("show_when_locked", false) else savedInstanceState?.getBoolean(KEY_OVER_KEYGUARD) == true)
-        setContent { val args by launch; BeaconFixTheme { BeaconFixRoot(args) } }
+        // only when Settings → Developer automation is explicitly enabled.
+        requestLockScreen(if (fresh) intent.getBooleanExtra("show_when_locked", false) else savedInstanceState?.getBoolean(KEY_OVER_KEYGUARD) == true)
+        setContent {
+            val args by launch
+            val themeId by prefs.appTheme.collectAsStateWithLifecycle(initialValue = org.sworrl.beaconfix.ui.theme.AppTheme.DYNAMIC_YOU_DARK.id)
+            val doomMode by prefs.doomBatteryMode.collectAsStateWithLifecycle(initialValue = org.sworrl.beaconfix.data.DoomBatteryMode.DEFAULT)
+            BeaconFixTheme(themeId = themeId, doomMode = doomMode) { BeaconFixRoot(args) }
+        }
+    }
+    private fun requestLockScreen(requested: Boolean) {
+        if (!requested) { lockScreen(false); return }
+        lifecycleScope.launch { if (prefs.devAutomation.first()) lockScreen(true) else lockScreen(false) }
     }
     /**
      * One-shot: drawing over the keyguard holds for the launch that asked for it and ends with the next intent without
@@ -71,7 +96,7 @@ class MainActivity : ComponentActivity() {
     private fun simHook(i: Intent) {
         if (!i.hasExtra("sim_offline") && !i.hasExtra("sim_no_desktop")) return
         lifecycleScope.launch {
-            if (!BuildConfig.DEBUG && !prefs.devAutomation.first()) return@launch
+            if (!prefs.devAutomation.first()) return@launch
             if (i.hasExtra("sim_offline")) prefs.setSimOffline(i.getBooleanExtra("sim_offline", false))
             if (i.hasExtra("sim_no_desktop")) prefs.setSimNoDesktop(i.getBooleanExtra("sim_no_desktop", false))
         }
@@ -106,7 +131,7 @@ class MainActivity : ComponentActivity() {
     private val launch = mutableStateOf(LaunchArgs())
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent); setIntent(intent); launch.value = incoming(intent, LaunchArgs.from(intent)); rttHook(intent); simHook(intent)
-        lockScreen(intent.getBooleanExtra("show_when_locked", false))
+        requestLockScreen(intent.getBooleanExtra("show_when_locked", false))
     }
 }
 

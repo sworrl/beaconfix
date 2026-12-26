@@ -32,7 +32,7 @@ public static class WidgetCards
                 Text(current.Condition, size: "small", subtle: true, spacing: "none"),
             ], "stretch"),
             Column([
-                Text(Trim(snapshot.Location.Place, 22), weight: "bolder", spacing: "none", align: "right"),
+                Text(Trim(PlaceNameFormatter.FormatShortPlace(snapshot.Location, compact: true), 24), weight: "bolder", spacing: "none", align: "right"),
                 Text($"±{WeatherUnits.JsRound(snapshot.Location.Accuracy)} m · {snapshot.Fix.ApCount} APs", size: "small", subtle: true, spacing: "none", align: "right"),
             ], "auto")));
         if (weather.Rain.Short.Length > 0)
@@ -60,7 +60,7 @@ public static class WidgetCards
         body.Add(ColumnSet(
             Column([Text(current.Glyph, size: "large")], "auto"),
             Column([
-                Text(Trim(snapshot.Location.Place, 34), size: "medium", weight: "bolder", spacing: "none"),
+                Text(Trim(snapshot.Location.Place, 56), size: "medium", weight: "bolder", spacing: "none"),
                 Text($"{current.Condition} · feels {current.Feels}", size: "small", subtle: true, spacing: "none"),
             ], "stretch"),
             Column([
@@ -114,7 +114,7 @@ public static class WidgetCards
         body.Add(ColumnSet(
             Column([Text(current.Glyph, size: "extraLarge")], "auto"),
             Column([
-                Text(Trim(snapshot.Location.Place, 40), size: "large", weight: "bolder", spacing: "none"),
+                Text(Trim(snapshot.Location.Place, 56), size: "large", weight: "bolder", spacing: "none"),
                 Text($"{current.Condition} · feels {current.Feels} · {current.Cloud}% cloud", size: "small", subtle: true, spacing: "none"),
                 Text($"{snapshot.Location.Coords} · ±{WeatherUnits.JsRound(snapshot.Location.Accuracy)} m · {fix.ApUsed}/{fix.ApCount} APs", size: "small", color: "accent", spacing: "none"),
             ], "stretch"),

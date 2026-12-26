@@ -100,6 +100,12 @@ fun IdentityScreen(onBack: () -> Unit, onLink: () -> Unit = {}, vm: IdentityView
     val offer by vm.offerText.collectAsStateWithLifecycle(); val statement by vm.statementText.collectAsStateWithLifecycle(); val staged by vm.importBundle.collectAsStateWithLifecycle()
     val incoming by vm.incomingLink.collectAsStateWithLifecycle()
     val ctx = LocalContext.current; val clip = LocalClipboardManager.current
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        val window = generateSequence(ctx) { (it as? android.content.ContextWrapper)?.baseContext }
+            .filterIsInstance<android.app.Activity>().firstOrNull()?.window
+        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
+    }
     var mode by remember { mutableStateOf("view") }   // view | scan
     var pass by remember { mutableStateOf("") }; var newName by remember(rec?.name) { mutableStateOf(rec?.name ?: "") }
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri -> uri?.let { vm.writeExport(it) } }

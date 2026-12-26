@@ -12,6 +12,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -159,9 +160,9 @@ class CollectorService : LifecycleService() {
     }
 
     private fun startLoop() {
-        if (loop == null) loop = lifecycleScope.launch { run() }
+        if (loop == null) loop = lifecycleScope.launch(Dispatchers.Default) { run() }
         if (locationJob == null) {
-            locationJob = lifecycleScope.launch {
+            locationJob = lifecycleScope.launch(Dispatchers.Default) {
                 // Sitting still: no GPS of our own, just the fixes other requests produce (Nightmare and a survey excepted)
                 combine(prefs.doomBatteryMode, motion.idle, status.state.map { it.survey }) { m, idle, survey -> m to (idle && !survey && m != DoomBatteryMode.NIGHTMARE) }
                     .distinctUntilChanged().collectLatest { (doomMode, still) ->
@@ -252,7 +253,7 @@ class CollectorService : LifecycleService() {
 
     private var lastState = org.sworrl.beaconfix.widget.WidgetState()
     private fun notification(): Notification = notifier.build(lastState, ongoing = true, collectorState = widgets.collectorText(), events = widgets.recent)
-    private fun refreshNotification() { lifecycleScope.launch { runCatching { lastState = widgets.current(); notifier.post(lastState, true, widgets.collectorText(), widgets.recent) } } }
+    private fun refreshNotification() { lifecycleScope.launch(Dispatchers.IO) { runCatching { lastState = widgets.current(); notifier.post(lastState, true, widgets.collectorText(), widgets.recent) } } }
 
     override fun onDestroy() {
         loop?.cancel(); loop = null

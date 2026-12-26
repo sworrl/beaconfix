@@ -51,9 +51,11 @@ class BeaconFixApp : Application(), Configuration.Provider {
         }
         notifier.ensureChannel()
         sightingAlerts.ensureChannels()
-        syncScheduler.ensurePeriodic()
-        org.sworrl.beaconfix.sightings.HibfWatcher.ensurePeriodic(this)   // the plate watch (docs/SIGHTINGS.md §4.5)
-        widgets.ensurePeriodic()
+        appScope.launch(Dispatchers.IO) {
+            runCatching { syncScheduler.ensurePeriodic() }
+            runCatching { org.sworrl.beaconfix.sightings.HibfWatcher.ensurePeriodic(this@BeaconFixApp) }   // the plate watch (docs/SIGHTINGS.md §4.5)
+            runCatching { widgets.ensurePeriodic() }
+        }
         widgets.touch("start")
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch { org.sworrl.beaconfix.collector.CollectorService.ensure(this@BeaconFixApp, prefs) }
         org.sworrl.beaconfix.data.DevFlags.bind(prefs, appScope); org.sworrl.beaconfix.ui.Units.bind(prefs, appScope, cache)
@@ -65,6 +67,13 @@ class BeaconFixApp : Application(), Configuration.Provider {
         appScope.launch {
             if (prefs.estimatorVersion.first() < org.sworrl.beaconfix.estimate.Estimator.VERSION)
                 runCatching { estimates.refitAll(announce = false) }.onSuccess { prefs.setEstimatorVersion(org.sworrl.beaconfix.estimate.Estimator.VERSION) }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            runCatching { org.osmdroid.tileprovider.BitmapPool.getInstance().clearBitmapPool() }
         }
     }
 

@@ -104,9 +104,9 @@ fun BeaconFixRoot(launch: LaunchArgs = LaunchArgs()) {
     val ctx = LocalContext.current
     val prefs = remember { EntryPointAccessors.fromApplication(ctx.applicationContext, WidgetEntryPoint::class.java).prefs() }
     LaunchedEffect(launch.seq) {
-        // MainActivity is exported, so any app can send these extras: identity import and wipe are adb automation only
-        // (a debug build, or Settings → Developer automation on).
-        val dev = BuildConfig.DEBUG || prefs.devAutomation.first()
+        // MainActivity is exported, so any app can send these extras: identity import and wipe require
+        // Settings → Developer automation to be explicitly enabled.
+        val dev = prefs.devAutomation.first()
         if (dev && !launch.importHost.isNullOrBlank() && !launch.importCode.isNullOrBlank()) { if (launch.importDryRun) idVm.checkImportFromCode(launch.importHost, launch.importCode, launch.importPass ?: "") else idVm.importFromCodeAndPass(launch.importHost, launch.importCode, launch.importPass ?: "") }
         if (dev && launch.action == "forget_identity") idVm.forgetAll()
         if (!launch.linkPayload.isNullOrBlank() && launch.linkPayload.startsWith(org.sworrl.beaconfix.identity.IdentityOps.PREFIX)) idVm.handleScanned(launch.linkPayload)
@@ -124,7 +124,7 @@ fun BeaconFixRoot(launch: LaunchArgs = LaunchArgs()) {
         // address and asks: a paired desktop receives this phone's location history and feeds the Help screen, widget,
         // tile and Call button. Only adb automation (a debug build, or Developer automation on) still pairs at once.
         if (!launch.pairHost.isNullOrBlank()) {
-            val dev = BuildConfig.DEBUG || prefs.devAutomation.first()
+            val dev = prefs.devAutomation.first()
             org.sworrl.beaconfix.nav.PairRequest.route(launch.pairHost, launch.pairPort, dev) { android.net.Uri.encode(it) }?.let { nav.navigate(it) }
         }
         // A link offer / statement from outside (a tapped link, another app) is never acted on unasked: it waits on the
@@ -133,11 +133,11 @@ fun BeaconFixRoot(launch: LaunchArgs = LaunchArgs()) {
         if (launch.file != null) nav.navigate("import")
         if (launch.importDryRun) nav.navigate("identity")
         when (launch.action) {
-            "sync" -> rootVm.syncNow(); "scan" -> rootVm.scanOnce(); "hub_enrol" -> { if (BuildConfig.DEBUG || prefs.devAutomation.first()) rootVm.hubEnrolThroughPc(); nav.navigate("link") }; "collector_on" -> rootVm.collector(true); "collector_off" -> rootVm.collector(false)
+            "sync" -> rootVm.syncNow(); "scan" -> rootVm.scanOnce(); "hub_enrol" -> { if (prefs.devAutomation.first()) rootVm.hubEnrolThroughPc(); nav.navigate("link") }; "collector_on" -> rootVm.collector(true); "collector_off" -> rootVm.collector(false)
             "help" -> nav.navigate("help?focus="); "help_peds" -> nav.navigate("help?focus=peds"); "find_rv" -> nav.navigate("home") { popUpTo("home"); launchSingleTop = true }
             "share_location" -> shareVm.shareLocation(ctx)
             "sighting" -> launch.sightingUid?.let { nav.navigate("sighting/" + android.net.Uri.encode(it)) } ?: nav.navigate("sightings")
-            "identity", "widgets", "import", "map", "weather", "beacons", "survey", "settings", "trip", "events", "nearby", "more", "sync_tab", "anchors", "detector", "hub", "alpr", "link", "sightings", "licenses", "esp_nodes", "doom_power" -> nav.navigate(if (launch.action == "sync_tab") "sync" else launch.action)
+            "identity", "widgets", "import", "map", "weather", "beacons", "survey", "settings", "themes", "trip", "events", "nearby", "more", "sync_tab", "anchors", "detector", "hub", "alpr", "link", "sightings", "licenses", "esp_nodes", "doom_power" -> nav.navigate(if (launch.action == "sync_tab") "sync" else launch.action)
         }
     }
     val wide = currentWindowAdaptiveInfo().windowSizeClass.windowWidthSizeClass != WindowWidthSizeClass.COMPACT
@@ -176,7 +176,8 @@ private fun Graph(nav: NavHostController, idVm: IdentityViewModel, modifier: Mod
         composable("link") { LinkScreen(onBack = { nav.popBackStack() }) }
         composable("alpr") { org.sworrl.beaconfix.alpr.ui.AlprScreen(onBack = { nav.popBackStack() }) }
         composable("detector") { org.sworrl.beaconfix.ui.screens.DetectorScreen(onAlpr = { nav.navigate("alpr") }) }
-        composable("settings") { SettingsScreen(onPair = { nav.navigate("link") }, onIdentity = { nav.navigate("identity") }, onWidgets = { nav.navigate("widgets") }, onImport = { nav.navigate("import") }, onLicenses = { nav.navigate("licenses") }, onAlpr = { nav.navigate("alpr") }, onTrip = { nav.navigate("trip") }, onMap = { nav.navigate("map") }, onDoom = { nav.navigate("doom_power") }) }
+        composable("settings") { SettingsScreen(onPair = { nav.navigate("link") }, onIdentity = { nav.navigate("identity") }, onWidgets = { nav.navigate("widgets") }, onImport = { nav.navigate("import") }, onLicenses = { nav.navigate("licenses") }, onAlpr = { nav.navigate("alpr") }, onTrip = { nav.navigate("trip") }, onMap = { nav.navigate("map") }, onDoom = { nav.navigate("doom_power") }, onThemes = { nav.navigate("themes") }) }
+        composable("themes") { org.sworrl.beaconfix.ui.screens.ThemeScreen(onBack = { nav.popBackStack() }) }
         composable("licenses") { org.sworrl.beaconfix.ui.screens.LicensesScreen(onBack = { nav.popBackStack() }) }
         composable("sightings") { org.sworrl.beaconfix.sightings.ui.SightingsScreen(onOpen = { nav.navigate("sighting/" + android.net.Uri.encode(it)) }, onBack = { nav.popBackStack() }) }
         composable("sighting/{uid}") { e ->

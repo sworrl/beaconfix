@@ -27,7 +27,7 @@ namespace BeaconFix.Desktop.Controls;
 public sealed class TaskbarWeatherWidget : IDisposable
 {
     private const double MinPillDipWidth = 224;
-    private const double MaxPillDipWidth = 460;
+    private const double MaxPillDipWidth = 540;
     private const double PillDipHeight = 40;
     private const double SolarBarMinDipWidth = 34;
     private const string WindowClassName = "BeaconFixTaskbarWeatherWndClass";
@@ -42,26 +42,6 @@ public sealed class TaskbarWeatherWidget : IDisposable
         Aqi,
         Uv,
     }
-
-    private static readonly Dictionary<string, string> RegionCodes = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["Alabama"] = "AL", ["Alaska"] = "AK", ["Arizona"] = "AZ", ["Arkansas"] = "AR",
-        ["California"] = "CA", ["Colorado"] = "CO", ["Connecticut"] = "CT", ["Delaware"] = "DE",
-        ["District of Columbia"] = "DC", ["Florida"] = "FL", ["Georgia"] = "GA", ["Hawaii"] = "HI",
-        ["Idaho"] = "ID", ["Illinois"] = "IL", ["Indiana"] = "IN", ["Iowa"] = "IA",
-        ["Kansas"] = "KS", ["Kentucky"] = "KY", ["Louisiana"] = "LA", ["Maine"] = "ME",
-        ["Maryland"] = "MD", ["Massachusetts"] = "MA", ["Michigan"] = "MI", ["Minnesota"] = "MN",
-        ["Mississippi"] = "MS", ["Missouri"] = "MO", ["Montana"] = "MT", ["Nebraska"] = "NE",
-        ["Nevada"] = "NV", ["New Hampshire"] = "NH", ["New Jersey"] = "NJ", ["New Mexico"] = "NM",
-        ["New York"] = "NY", ["North Carolina"] = "NC", ["North Dakota"] = "ND", ["Ohio"] = "OH",
-        ["Oklahoma"] = "OK", ["Oregon"] = "OR", ["Pennsylvania"] = "PA", ["Rhode Island"] = "RI",
-        ["South Carolina"] = "SC", ["South Dakota"] = "SD", ["Tennessee"] = "TN", ["Texas"] = "TX",
-        ["Utah"] = "UT", ["Vermont"] = "VT", ["Virginia"] = "VA", ["Washington"] = "WA",
-        ["West Virginia"] = "WV", ["Wisconsin"] = "WI", ["Wyoming"] = "WY",
-        ["Alberta"] = "AB", ["British Columbia"] = "BC", ["Manitoba"] = "MB", ["New Brunswick"] = "NB",
-        ["Newfoundland and Labrador"] = "NL", ["Nova Scotia"] = "NS", ["Ontario"] = "ON",
-        ["Prince Edward Island"] = "PE", ["Quebec"] = "QC", ["Saskatchewan"] = "SK",
-    };
 
     private static readonly WndProcDelegate StaticWndProc = DispatchWndProc;
     private static readonly Dictionary<IntPtr, TaskbarWeatherWidget> Instances = [];
@@ -186,6 +166,7 @@ public sealed class TaskbarWeatherWidget : IDisposable
     private long _lastRecreateTick;
     private bool _enabled = true;
     private bool _visible;
+    private bool _hiddenForFullscreen;
     private bool _disposed;
     private bool _loggedPlacement;
     private bool _lightTheme;
@@ -1119,40 +1100,8 @@ public sealed class TaskbarWeatherWidget : IDisposable
             _lastWorkPhys.Bottom);
     }
 
-    public static string FormatShortPlace(LocationSnapshot loc, string? overrideLabel = null)
-    {
-        if (!string.IsNullOrWhiteSpace(overrideLabel))
-            return overrideLabel.Trim();
-
-        var city = loc.City?.Trim() ?? "";
-        var region = loc.Region?.Trim() ?? "";
-        if (city.Length > 0 && region.Length > 0)
-        {
-            if (RegionCodes.TryGetValue(region, out var code))
-                return $"{city}, {code}";
-            if (region.Length <= 3)
-                return $"{city}, {region.ToUpperInvariant()}";
-            if (region.Contains(' '))
-            {
-                var initials = string.Concat(region.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                    .Select(p => char.ToUpperInvariant(p[0])));
-                if (initials.Length is >= 2 and <= 3)
-                    return $"{city}, {initials}";
-            }
-            return $"{city}, {region}";
-        }
-        if (city.Length > 0)
-            return city;
-
-        var place = loc.Place?.Trim() ?? "";
-        if (place.Contains(','))
-        {
-            var parts = place.Split(',', 2, StringSplitOptions.TrimEntries);
-            if (parts.Length == 2 && RegionCodes.TryGetValue(parts[1], out var code))
-                return $"{parts[0]}, {code}";
-        }
-        return place.Length > 0 ? place : "BeaconFix";
-    }
+    public static string FormatShortPlace(LocationSnapshot loc, string? overrideLabel = null, bool compact = false)
+        => PlaceNameFormatter.FormatShortPlace(loc, overrideLabel, compact);
 
     public void UpdateSnapshot(WidgetSnapshot snapshot)
     {
@@ -1306,14 +1255,13 @@ public sealed class TaskbarWeatherWidget : IDisposable
             ? _lastSnapshot.Location.City.Trim()
             : "";
 
-        if (feelsDiffF >= 5.0 && travelCity.Length > 0)
-            _conditionText.Text = $"Feels {FormatDegShort(cur.Feels)} · {travelCity}";
-        else if (feelsDiffF >= 5.0)
-            _conditionText.Text = $"{cond} · Feels {FormatDegShort(cur.Feels)}";
-        else if (travelCity.Length > 0)
-            _conditionText.Text = $"{travelCity} · {cond}";
-        else
-            _conditionText.Text = cond;
+        var compact = _activeLayoutTier is WidgetLayoutTier.CompactFull or WidgetLayoutTier.CompactNoEvent;
+        _conditionText.Text = PlaceNameFormatter.FormatTravelConditionLine(
+            cond,
+            travelCity,
+            FormatDegShort(cur.Feels),
+            feelsDiffF,
+            compact);
 
         ApplyConditionTextColor(w, curF, feelsF, feelsDiffF);
     }
@@ -1490,7 +1438,8 @@ public sealed class TaskbarWeatherWidget : IDisposable
     {
         var loc = snapshot.Location;
         var fix = snapshot.Fix;
-        var shortPlace = FormatShortPlace(loc, _settings.PlaceLabel);
+        var compact = _activeLayoutTier is WidgetLayoutTier.CompactFull or WidgetLayoutTier.CompactNoEvent;
+        var shortPlace = FormatShortPlace(loc, _settings.PlaceLabel, compact);
         _locTitleText.Text = shortPlace;
         _locTitleText.Foreground = BrushHex(_lightTheme ? "#0F172A" : "#F1F5F9");
 
@@ -2256,7 +2205,25 @@ public sealed class TaskbarWeatherWidget : IDisposable
 
         var autoHidden = (tb.Top >= mon.Monitor.Bottom - 6 && tbHeight > 12) ||
                          (tb.Bottom <= mon.Monitor.Top + 6 && tbHeight > 12);
-        if (autoHidden || IsMonitorCoveredByFullscreenApp(mon.Monitor, taskbar))
+        var fullscreen = !autoHidden && IsMonitorCoveredByFullscreenApp(mon.Handle, mon.Monitor, taskbar);
+        if (fullscreen != _hiddenForFullscreen)
+        {
+            _hiddenForFullscreen = fullscreen;
+            if (fullscreen)
+            {
+                _flyout.Dismiss();
+            }
+            else
+            {
+                try
+                {
+                    File.AppendAllText(Path.Combine(Path.GetTempPath(), "beaconfix-app.log"),
+                        $"{DateTimeOffset.Now:O} TaskbarWeatherWidget fullscreen ended: restoring pill{Environment.NewLine}");
+                }
+                catch { /* diagnostics */ }
+            }
+        }
+        if (autoHidden || fullscreen)
         {
             HideSurface();
             return;
@@ -2320,9 +2287,16 @@ public sealed class TaskbarWeatherWidget : IDisposable
 
             if (chosenTier != _activeLayoutTier)
             {
+                var prevCompact = _activeLayoutTier is WidgetLayoutTier.CompactFull or WidgetLayoutTier.CompactNoEvent;
+                var nextCompact = chosenTier is WidgetLayoutTier.CompactFull or WidgetLayoutTier.CompactNoEvent;
                 _activeLayoutTier = chosenTier;
                 _hasRenderedFrame = false;
                 _loggedPlacement = false;
+                if (prevCompact != nextCompact && _lastSnapshot is not null)
+                {
+                    UpdateConditionLine();
+                    UpdateLocationView(_lastSnapshot);
+                }
             }
             _lastAvailableDipW = slot.AvailableDipWidth;
             ApplyLayoutTier(chosenTier, slot.AvailableDipWidth);
@@ -2494,37 +2468,205 @@ public sealed class TaskbarWeatherWidget : IDisposable
         return false;
     }
 
-    private bool IsMonitorCoveredByFullscreenApp(RECT monitorRect, IntPtr taskbar)
+    private bool IsMonitorCoveredByFullscreenApp(IntPtr hMonitor, RECT monitorRect, IntPtr taskbar)
     {
+        const uint MONITOR_DEFAULTTONEAREST = 2;
+        const int GWL_STYLE = -16;
+        const int GWL_EXSTYLE = -20;
+        const int WS_CAPTION = 0x00C00000;
+        const int WS_THICKFRAME = 0x00040000;
+        const int WS_EX_TOOLWINDOW = 0x00000080;
+        const int WS_EX_TRANSPARENT = 0x00000020;
+        const uint GW_HWNDNEXT = 2;
+
         var fg = GetForegroundWindow();
-        if (fg == IntPtr.Zero || fg == _hwnd || fg == taskbar) return false;
-        if (new WindowInteropHelper(_flyout).Handle is var flyHwnd && flyHwnd != IntPtr.Zero && fg == flyHwnd) return false;
+        var flyHwnd = new WindowInteropHelper(_flyout).Handle;
+        var hoverHwnd = new WindowInteropHelper(_hoverCard).Handle;
 
-        var cls = GetClassNameOf(fg);
-        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or
-            "Windows.UI.Core.CoreWindow" or "XamlExplorerHostIslandWindow" or "Xaml_WindowedPopupClass" or
+        var fgIsShellOrOwn = fg == IntPtr.Zero ||
+                             fg == _hwnd ||
+                             fg == taskbar ||
+                             (flyHwnd != IntPtr.Zero && fg == flyHwnd) ||
+                             (hoverHwnd != IntPtr.Zero && fg == hoverHwnd);
+
+        var fgClass = fg != IntPtr.Zero ? GetClassNameOf(fg) : "";
+        if (!fgIsShellOrOwn)
+        {
+            if (IsShellWindowClass(fgClass) || IsShellExperienceWindow(fg, fgClass))
+                fgIsShellOrOwn = true;
+        }
+
+        var qunsState = 0;
+        try
+        {
+            if (SHQueryUserNotificationState(out var q) == 0)
+                qunsState = q;
+        }
+        catch { }
+
+        var taskbarAutoHide = IsTaskbarAutoHide();
+        var fgOnThisMonitor = false;
+        var fgMatchesFullscreen = false;
+        var fgRect = new RECT();
+
+        if (!fgIsShellOrOwn && fg != IntPtr.Zero)
+        {
+            var fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            fgOnThisMonitor = hMonitor == IntPtr.Zero || fgMon == hMonitor;
+            if (fgOnThisMonitor && TryGetWindowBoundsForFullscreen(fg, out fgRect))
+            {
+                var fgStyle = GetWindowLong(fg, GWL_STYLE);
+                var fgEx = GetWindowLong(fg, GWL_EXSTYLE);
+                var fgInfo = new FullscreenWindowInfo(
+                    IsVisible: IsWindowVisible(fg),
+                    IsMinimized: IsIconic(fg),
+                    IsCloaked: IsWindowCloaked(fg),
+                    IsOwnOrShell: false,
+                    IsClickThroughOverlay: (fgEx & WS_EX_TRANSPARENT) != 0,
+                    IsMaximized: IsZoomed(fg),
+                    HasCaptionAndThickFrame: (fgStyle & (WS_CAPTION | WS_THICKFRAME)) == (WS_CAPTION | WS_THICKFRAME),
+                    Left: fgRect.Left,
+                    Top: fgRect.Top,
+                    Right: fgRect.Right,
+                    Bottom: fgRect.Bottom);
+                fgMatchesFullscreen = TaskbarWidgetLayout.IsFullscreenAppWindow(
+                    fgInfo, monitorRect.Left, monitorRect.Top, monitorRect.Right, monitorRect.Bottom, taskbarAutoHide);
+            }
+        }
+
+        var occludedByBackground = false;
+        var matchedHwnd = fgMatchesFullscreen ? fg : IntPtr.Zero;
+        var matchedRect = fgRect;
+        var matchedClass = fgClass;
+
+        if (!fgIsShellOrOwn && !fgMatchesFullscreen)
+        {
+            var cur = GetTopWindow(IntPtr.Zero);
+            for (var i = 0; i < 48 && cur != IntPtr.Zero; i++, cur = GetWindow(cur, GW_HWNDNEXT))
+            {
+                if (cur == _hwnd || cur == taskbar || (flyHwnd != IntPtr.Zero && cur == flyHwnd) || (hoverHwnd != IntPtr.Zero && cur == hoverHwnd))
+                    continue;
+                if (!IsWindowVisible(cur) || IsIconic(cur) || IsWindowCloaked(cur))
+                    continue;
+
+                var cls = GetClassNameOf(cur);
+                if (IsShellWindowClass(cls) || IsShellExperienceWindow(cur, cls))
+                    continue;
+
+                var ex = GetWindowLong(cur, GWL_EXSTYLE);
+                if ((ex & WS_EX_TRANSPARENT) != 0 || (ex & WS_EX_TOOLWINDOW) != 0)
+                    continue;
+
+                var curMon = MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST);
+                if (hMonitor != IntPtr.Zero && curMon != hMonitor)
+                    continue;
+
+                if (!TryGetWindowBoundsForFullscreen(cur, out var r))
+                    continue;
+                if (r.Right - r.Left < 200 || r.Bottom - r.Top < 200)
+                    continue;
+
+                var st = GetWindowLong(cur, GWL_STYLE);
+                var info = new FullscreenWindowInfo(
+                    IsVisible: true,
+                    IsMinimized: false,
+                    IsCloaked: false,
+                    IsOwnOrShell: false,
+                    IsClickThroughOverlay: false,
+                    IsMaximized: IsZoomed(cur),
+                    HasCaptionAndThickFrame: (st & (WS_CAPTION | WS_THICKFRAME)) == (WS_CAPTION | WS_THICKFRAME),
+                    Left: r.Left,
+                    Top: r.Top,
+                    Right: r.Right,
+                    Bottom: r.Bottom);
+                if (TaskbarWidgetLayout.IsFullscreenAppWindow(
+                        info, monitorRect.Left, monitorRect.Top, monitorRect.Right, monitorRect.Bottom, taskbarAutoHide))
+                {
+                    occludedByBackground = true;
+                    matchedHwnd = cur;
+                    matchedRect = r;
+                    matchedClass = cls;
+                }
+                break;
+            }
+        }
+
+        var shouldHide = TaskbarWidgetLayout.ShouldHideForFullscreen(
+            fgIsShellOrOwn,
+            fgOnThisMonitor,
+            qunsState,
+            fgMatchesFullscreen,
+            occludedByBackground);
+
+        if (shouldHide && !_hiddenForFullscreen)
+        {
+            var target = matchedHwnd != IntPtr.Zero ? matchedHwnd : fg;
+            var procName = GetProcessNameSafe(target);
+            try
+            {
+                File.AppendAllText(Path.Combine(Path.GetTempPath(), "beaconfix-app.log"),
+                    $"{DateTimeOffset.Now:O} TaskbarWeatherWidget fullscreen detected: proc={procName} cls={matchedClass} quns={qunsState} rect=({matchedRect.Left},{matchedRect.Top},{matchedRect.Right},{matchedRect.Bottom}) bg={occludedByBackground}{Environment.NewLine}");
+            }
+            catch { /* diagnostics */ }
+        }
+
+        return shouldHide;
+    }
+
+    private static bool IsShellWindowClass(string cls) =>
+        cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or
+            "XamlExplorerHostIslandWindow" or "Xaml_WindowedPopupClass" or
             "ForegroundStaging" or "Shell_InputSwitchTopLevelWindow" or "TopLevelWindowForOverflowXamlIsland" or
-            "Windows.UI.Input.InputSite.WindowClass")
-            return false;
+            "Windows.UI.Input.InputSite.WindowClass";
 
-        if (IsShellExperienceWindow(fg, cls))
-            return false;
-
+    private static bool IsWindowCloaked(IntPtr hwnd)
+    {
         const int DWMWA_CLOAKED = 14;
-        if (DwmGetWindowAttribute(fg, DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 && cloaked != 0)
+        return DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
+    }
+
+    private static bool TryGetWindowBoundsForFullscreen(IntPtr hwnd, out RECT rect)
+    {
+        const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out RECT dwmRect, Marshal.SizeOf<RECT>()) == 0 &&
+            dwmRect.Right > dwmRect.Left && dwmRect.Bottom > dwmRect.Top)
+        {
+            rect = dwmRect;
+            return true;
+        }
+        return GetWindowRect(hwnd, out rect);
+    }
+
+    private static bool IsTaskbarAutoHide()
+    {
+        try
+        {
+            const uint ABM_GETSTATE = 0x00000004;
+            const int ABS_AUTOHIDE = 0x00000001;
+            var data = new APPBARDATA { cbSize = (uint)Marshal.SizeOf<APPBARDATA>() };
+            var state = SHAppBarMessage(ABM_GETSTATE, ref data);
+            return ((int)state & ABS_AUTOHIDE) != 0;
+        }
+        catch
+        {
             return false;
+        }
+    }
 
-        if (!GetWindowRect(fg, out var rect)) return false;
-        var coversMonitor = rect.Left <= monitorRect.Left &&
-                            rect.Top <= monitorRect.Top &&
-                            rect.Right >= monitorRect.Right &&
-                            rect.Bottom >= monitorRect.Bottom;
-        if (!coversMonitor) return false;
-
-        // If Shell_TrayWnd itself is still above fg in Z-order, the taskbar is uncovered.
-        if (IsAboveWindow(taskbar, fg)) return false;
-
-        return true;
+    private static string GetProcessNameSafe(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return "none";
+        try
+        {
+            GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid == 0) return "unknown";
+            using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+            return proc.ProcessName;
+        }
+        catch
+        {
+            return "unknown";
+        }
     }
 
     private bool IsShellExperienceWindow(IntPtr fg, string cls)
@@ -2799,10 +2941,10 @@ public sealed class TaskbarWeatherWidget : IDisposable
         _rightDeckContainer.MinWidth = isCompact ? 114 : 148;
         _rangeTrack.MinWidth = isCompact ? 18 : 28;
         _solarTrack.MinWidth = isCompact ? 18 : SolarBarMinDipWidth;
-        _windMainText.MaxWidth = isCompact ? 108 : 136;
-        _windSubText.MaxWidth = isCompact ? 104 : 132;
-        _locTitleText.MaxWidth = isCompact ? 108 : 136;
-        _locSubText.MaxWidth = isCompact ? 114 : 144;
+        _windMainText.MaxWidth = isCompact ? 112 : 164;
+        _windSubText.MaxWidth = isCompact ? 108 : 164;
+        _locTitleText.MaxWidth = isCompact ? 128 : (effectiveTier == WidgetLayoutTier.NoEvent ? 230 : 216);
+        _locSubText.MaxWidth = isCompact ? 128 : (effectiveTier == WidgetLayoutTier.NoEvent ? 230 : 216);
 
         var targetSparkW = isCompact ? 112.0 : 140.0;
         if (Math.Abs(_sparklineCanvas.Width - targetSparkW) > 0.5)
@@ -2820,8 +2962,8 @@ public sealed class TaskbarWeatherWidget : IDisposable
 
         _conditionText.Visibility = showCondition ? Visibility.Visible : Visibility.Collapsed;
         _conditionText.MaxWidth = effectiveTier == WidgetLayoutTier.CoreOnly
-            ? Math.Clamp(availableDipW - 58, 52, 136)
-            : (isCompact ? 96 : 136);
+            ? Math.Clamp(availableDipW - 58, 52, 200)
+            : (isCompact ? 116 : (effectiveTier == WidgetLayoutTier.NoEvent ? 224 : 210));
 
         UpdateTopRowBadge(showEvent);
     }
@@ -3550,6 +3692,35 @@ public sealed class TaskbarWeatherWidget : IDisposable
     [DllImport("user32.dll")]
     private static extern bool GetWindowBand(IntPtr hWnd, out uint pdwBand);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct APPBARDATA
+    {
+        public uint cbSize;
+        public IntPtr hWnd;
+        public uint uCallbackMessage;
+        public uint uEdge;
+        public RECT rc;
+        public IntPtr lParam;
+    }
+
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+    [DllImport("shell32.dll")]
+    private static extern int SHQueryUserNotificationState(out int pquns);
+
+    [DllImport("shell32.dll")]
+    private static extern UIntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetTopWindow(IntPtr hWnd);
 }

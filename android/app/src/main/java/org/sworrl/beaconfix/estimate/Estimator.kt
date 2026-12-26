@@ -759,14 +759,30 @@ object Estimator {
         var grow = 1.0
         while (true) {
             members = ArrayList(); cl = ArrayList()
+            var overflow = false
             for (i in sm.indices) {
                 var found = -1
-                for (k in cl.indices)
-                    if (cl[k].dk == sm[i].dk && hypot(sm[i].x - cl[k].sx, sm[i].y - cl[k].sy) < grow * placeRadius(sm[i].acc, cl[k].sa, opt.clusterMinM, opt.clusterAccK)) { found = k; break }
-                if (found < 0) { val c = Cl(); c.dk = sm[i].dk; c.sx = sm[i].x; c.sy = sm[i].y; c.sa = sm[i].acc; cl.add(c); members.add(arrayListOf(i)) }
-                else members[found].add(i)
+                val sx = sm[i].x
+                val sy = sm[i].y
+                val sa = sm[i].acc
+                val dk = sm[i].dk
+                for (k in cl.indices) {
+                    val ck = cl[k]
+                    if (ck.dk == dk) {
+                        val dx = sx - ck.sx
+                        val dy = sy - ck.sy
+                        val r = grow * placeRadius(sa, ck.sa, opt.clusterMinM, opt.clusterAccK)
+                        if (dx * dx + dy * dy < r * r) { found = k; break }
+                    }
+                }
+                if (found < 0) {
+                    if (cl.size >= opt.maxClusters) { overflow = true; break }
+                    val c = Cl(); c.dk = dk; c.sx = sx; c.sy = sy; c.sa = sa; cl.add(c); members.add(arrayListOf(i))
+                } else {
+                    members[found].add(i)
+                }
             }
-            if (cl.size <= opt.maxClusters) break
+            if (!overflow || grow > 1e6) break
             grow *= 1.5
         }
         val K = cl.size

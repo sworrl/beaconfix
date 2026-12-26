@@ -119,17 +119,17 @@ public sealed class TaskbarWeatherFlyout : Window
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var locStack = new StackPanel();
-        var titleRow = new WrapPanel { Orientation = Orientation.Horizontal };
+        var locStack = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
         _placeText = new TextBlock
         {
             Text = "Locating…",
             FontSize = 16,
             FontWeight = FontWeights.SemiBold,
             Foreground = Brushes.White,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 8, 0),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 3),
         };
+        var metaRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         var fixPill = new Border
         {
             Background = BrushHex("#331E3A5F"),
@@ -138,6 +138,7 @@ public sealed class TaskbarWeatherFlyout : Window
             CornerRadius = new CornerRadius(9),
             Padding = new Thickness(7, 1.5, 7, 1.5),
             VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
             Cursor = Cursors.Hand,
             ToolTip = "Click to view or pin exact location on map",
         };
@@ -150,19 +151,19 @@ public sealed class TaskbarWeatherFlyout : Window
             Foreground = BrushHex("#93C5FD"),
         };
         fixPill.Child = _fixBadgeText;
-        titleRow.Children.Add(_placeText);
-        titleRow.Children.Add(fixPill);
 
         _providerText = new TextBlock
         {
             Text = "Updating forecast…",
             FontSize = 11.5,
             Foreground = BrushHex("#A5B8D0"),
-            Margin = new Thickness(0, 2, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
-        locStack.Children.Add(titleRow);
-        locStack.Children.Add(_providerText);
+        metaRow.Children.Add(fixPill);
+        metaRow.Children.Add(_providerText);
+        locStack.Children.Add(_placeText);
+        locStack.Children.Add(metaRow);
         headerGrid.Children.Add(locStack);
 
         var headerActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
@@ -678,7 +679,9 @@ public sealed class TaskbarWeatherFlyout : Window
         _backdrop.Update(theme, cur.Condition, w.IsDay, cur.TempValue ?? 70, w.Rain.Level, w.Alerts.Count > 0);
         _heroIcon.Update(cur.Icon, cur.Condition, w.IsDay);
 
-        _placeText.Text = string.IsNullOrWhiteSpace(loc.Place) ? "Unknown Fix" : loc.Place;
+        var placeText = string.IsNullOrWhiteSpace(loc.Place) ? "Unknown Fix" : loc.Place.Trim();
+        _placeText.Text = placeText;
+        _placeText.FontSize = placeText.Length > 28 ? 14 : 16;
         _fixBadgeText.Text = loc.Source == "spectranode-lan"
             ? "STATION ANCHOR"
             : loc.Source == "ip"

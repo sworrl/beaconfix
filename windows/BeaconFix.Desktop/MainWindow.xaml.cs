@@ -482,7 +482,10 @@ public partial class MainWindow : Window
         var location = snapshot.Location;
         var current = snapshot.Weather.Current;
 
-        PlaceText.Text = string.IsNullOrWhiteSpace(location.Place) ? "Unknown Fix" : location.Place;
+        var fullPlace = string.IsNullOrWhiteSpace(location.Place) ? "Unknown Fix" : location.Place.Trim();
+        PlaceText.Text = fullPlace;
+        PlaceText.ToolTip = fullPlace;
+        PlaceText.FontSize = fullPlace.Length <= 24 ? 22 : fullPlace.Length <= 38 ? 18 : 15.5;
         CoordsText.Text = $"{location.Coords}  ·  ±{WeatherUnits.JsRound(location.Accuracy)} m  ·  {snapshot.Fix.ApUsed}/{snapshot.Fix.ApCount} APs";
         TempText.Text = current.Temp;
         ConditionText.Text = current.Condition;
